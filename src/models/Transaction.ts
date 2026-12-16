@@ -10,6 +10,8 @@ export interface ITransaction extends Document {
   amount: number;
   status: TransactionStatus;
   gateway: string; // "SSLCommerz" | "Mock"
+  method?: string; // "bKash" | "Nagad" | "Rocket" | "Card"
+  maskedAccount?: string; // e.g. "017••••5678" or "•••• 4242" — never full details
   createdAt: Date;
   paidAt?: Date;
 }
@@ -28,6 +30,8 @@ const transactionSchema = new Schema<ITransaction>(
       index: true,
     },
     gateway: { type: String, default: "Mock" },
+    method: { type: String, default: "" },
+    maskedAccount: { type: String, default: "" },
     paidAt: { type: Date },
   },
   { timestamps: { createdAt: true, updatedAt: false } }
@@ -45,6 +49,8 @@ export function publicTransaction(t: ITransaction) {
     amount: t.amount,
     status: t.status,
     gateway: t.gateway,
+    method: t.method || "",
+    maskedAccount: t.maskedAccount || "",
     createdAt: t.createdAt,
     paidAt: t.paidAt || null,
   };

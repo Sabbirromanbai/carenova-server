@@ -142,15 +142,81 @@ router.post(
   })
 );
 
-/** POST /api/payments/mock/confirm { transactionId } — completes a mock payment. */
+const MOCK_METHODS = ["bKash", "Nagad", "Rocket", "Card"] as const;
+
+function luhnOk(digits: string): boolean {
+  let sum = 0;
+  let alt = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let n = digits.charCodeAt(i) - 48;
+    if (alt) {
+      n *= 2;
+      if (n > 9) n -= 9;
+    }
+    sum += n;
+    alt = !alt;
+  }
+  return digits.length > 0 && sum % 10 === 0;
+}
+
+/**
+ * Validate the payment details sent by the mock checkout.
+ * Returns { method, maskedAccount } or an error message string.
+ * Full card number / CVC are validated only — never stored or logged.
+ */
+function validateMockDetails(body: any): { method: string; maskedAccount: string } | string {
+  const method = String(body?.method || "");
+  if (!MOCK_METHODS.includes(method as (typeof MOCK_METHODS)[number]))
+    return "Choose a payment method (bKash, Nagad, Rocket or Card).";
+
+  if (method === "Card") {
+    const card = body?.card || {};
+    const number = String(card.number || "").replace(/\D/g, "");
+    if (!number) return "Enter your card number to continue.";
+    if (number.length !== 16) return "Card number must be 16 digits.";
+    if (!luhnOk(number)) return "This card number looks invalid — please check it.";
+    const expiry = String(card.expiry || "");
+    const m = expiry.match(/^(\d{2})\/(\d{2})$/);
+    if (!expiry) return "Enter the card expiry (MM/YY).";
+    if (!m) return "Expiry must be MM/YY.";
+    const month = Number(m[1]);
+    const year = 2000 + Number(m[2]);
+    if (month < 1 || month > 12) return "Expiry month must be 01–12.";
+    const now = new Date();
+    if (year < now.getFullYear() || (year === now.getFullYear() && month < now.getMonth() + 1))
+      return "This card has expired — use a future expiry date.";
+    if (!/^\d{3}$/.test(String(card.cvc || ""))) return "CVC must be exactly 3 digits.";
+    if (String(card.name || "").trim().length < 3) return "Enter the name on the card.";
+    return { method, maskedAccount: `•••• ${number.slice(-4)}` };
+  }
+
+  let account = String(body?.account || "").replace(/[\s-]/g, "");
+  if (account.startsWith("+880")) account = "0" + account.slice(4);
+  else if (account.startsWith("880") && account.length === 13) account = "0" + account.slice(3);
+  if (!account) return `Enter your ${method} account number to continue.`;
+  if (!/^01[3-9]\d{8}$/.test(account))
+    return "Enter a valid 11-digit mobile number (01XXXXXXXXX, starting 013–019).";
+  return { method, maskedAccount: `${account.slice(0, 3)}••••${account.slice(-4)}` };
+}
+
+/**
+ * POST /api/payments/mock/confirm
+ * { transactionId, method, account } or { transactionId, method: "Card", card }
+ * — completes a mock payment only with valid payment details.
+ */
 router.post(
   "/mock/confirm",
   requireAuth("patient"),
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const { transactionId } = req.body || {};
     if (!transactionId) return fail(res, 400, "transactionId is required.");
+    const details = validateMockDetails(req.body);
+    if (typeof details === "string") return fail(res, 400, details);
     const txn = await Transaction.findOne({ transactionId, patientId: req.user!._id });
     if (!txn) return fail(res, 404, "Transaction not found.");
+    txn.method = details.method;
+    txn.maskedAccount = details.maskedAccount;
+    await txn.save();
     const paid = await markPaid(transactionId);
     const appointment = await Appointment.findById(txn.appointmentId);
     return res.json({
