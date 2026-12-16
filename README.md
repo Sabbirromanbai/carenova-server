@@ -4,8 +4,8 @@ CareNova is a next-generation telehealth and specialist care booking platform fo
 
 This repository is the **backend API**: Express + TypeScript + MongoDB (Mongoose), JWT role-based auth, SSLCommerz payments (with a mock gateway fallback for demos), and an AI health-triage endpoint (Gemini when a key is configured, smart Bangla + English rule-based triage otherwise).
 
-- **Live API:** _placeholder — replace with the deployed Render URL_
-- **Live client:** _placeholder — replace with the deployed Vercel URL_
+- **Live API:** https://carenova-server.onrender.com
+- **Live client:** https://carenova-client.vercel.app/
 - **Client repo:** https://github.com/Sabbirromanbai/carenova-client
 
 ## Test credentials
