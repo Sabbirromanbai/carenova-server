@@ -1,0 +1,113 @@
+# CareNova — Server
+
+CareNova is a next-generation telehealth and specialist care booking platform for Bangladesh. Patients search verified specialists by department, city and consultation fee, get AI-guided symptom triage, book online or in-person slots, and pay through SSLCommerz. Doctors (operators) manage their schedule, patient queue, digital prescriptions and earnings analytics. Admins verify doctor credentials, manage departments and users, and audit every booking and transaction.
+
+This repository is the **backend API**: Express + TypeScript + MongoDB (Mongoose), JWT role-based auth, SSLCommerz payments (with a mock gateway fallback for demos), and an AI health-triage endpoint (Gemini when a key is configured, smart Bangla + English rule-based triage otherwise).
+
+- **Live API:** _placeholder — replace with the deployed Render URL_
+- **Live client:** _placeholder — replace with the deployed Vercel URL_
+- **Client repo:** https://github.com/Sabbirromanbai/carenova-client
+
+## Test credentials
+
+| Role    | Email                    | Password     |
+| ------- | ------------------------ | ------------ |
+| Admin   | `admin@caresync.com`     | `Admin@1234` |
+| Doctor  | `doctor@carenova.health` | `Doctor@123` |
+| Patient | `patient@carenova.health`| `Patient@123`|
+
+The doctor account is linked to the verified profile of Dr. Farhana Rahman (Cardiology, Evercare Hospital). The patient account already has appointments, payments and saved specialists. Two extra doctor applications are seeded as **pending** so the admin verification flow can be demoed immediately.
+
+## Local setup
+
+```bash
+npm install
+cp .env.example .env   # optional — the server also runs with zero config
+npm run dev            # http://localhost:5000  (tsx watch)
+```
+
+Production:
+
+```bash
+npm run build
+npm start
+```
+
+Seed (clears and re-seeds demo data in the configured database):
+
+```bash
+npm run seed
+```
+
+### Database: zero-config by default
+
+- If `MONGODB_URI` is set (e.g. MongoDB Atlas), the server connects to it.
+- If it is **not** set, the server automatically starts an in-memory MongoDB via `mongodb-memory-server` and seeds the full demo dataset (6 departments, 14 verified doctors, 2 pending doctors, 7 days of slots, appointments, payments, reviews). This makes the API runnable anywhere — local machine or free-tier deploy — with no database setup. `GET /api/health` reports which mode is active (`"db": "memory" | "atlas"`).
+
+### Environment variables
+
+See `.env.example`. Key variables: `MONGODB_URI`, `JWT_SECRET`, `PORT`, `CLIENT_URL`, `SSLCOMMERZ_STORE_ID`, `SSLCOMMERZ_STORE_PASSWORD`, `SSLCOMMERZ_IS_LIVE` (`false` = sandbox), `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`. Secrets are never logged.
+
+- **Payments:** with SSLCommerz store credentials present, `POST /api/payments/init` creates a real SSLCommerz sandbox session (`https://sandbox.sslcommerz.com/gwprocess/v4/api.php`) with success/fail/cancel/IPN callbacks. Without credentials it returns a mock gateway URL on the client so the full booking → payment → confirmation flow can be demoed offline.
+- **AI triage:** with `GEMINI_API_KEY` present, triage uses the Gemini REST API; otherwise a built-in rule-based engine understands Bangla and English symptom keywords.
+- **Google OAuth:** `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` placeholders are provided for client-side Google sign-in; email + password JWT auth is fully implemented server-side.
+
+## Features
+
+- **Auth & roles** — register as patient or doctor (operator), login, profile update; password rule (≥6 chars, ≥1 uppercase, ≥1 lowercase); suspended accounts blocked; JWT middleware returns `401` (no/invalid token) and `403` (wrong role).
+- **Doctor discovery** — compound search across name/specialty/department/clinic/city, department + city + min/max fee filters, sorting (rating, fee, experience) and `skip()/limit()` pagination. Only verified + approved doctors are public; each card includes the next available slot.
+- **Slots** — operators create/edit/delete slots (doctor identity auto-injected from the token); overlapping slots for the same doctor are rejected with a clean `409`.
+- **Appointments** — atomic slot claiming prevents double-booking (`409` for the loser), booking references (`CN-XXXXXX`), patient cancellation of pending bookings frees the slot, operator queue with symptoms/history, status flow Pending → Confirmed → In-Progress → Completed, digital prescriptions.
+- **Payments** — SSLCommerz sandbox session init, mock gateway fallback, success/fail/cancel + IPN handlers, transaction records with booking ref, amount, status and timestamps; paying confirms the appointment.
+- **Analytics** — operator earnings via MongoDB aggregation; admin global overview (revenue, users, doctors, active appointments, top specialties, monthly revenue).
+- **Admin** — user management (role/status), doctor verification (approve/reject/suspend, BMDC license visible), department CRUD, all bookings, transaction audit — all paginated where lists are long.
+- **AI health triage** — symptom message (Bangla or English) → recommended department, urgency level, top 3 verified specialists and a safety disclaimer (emergency symptoms advise calling 999).
+- **Extras** — saved-specialists wishlist, support tickets from the contact form, patient reviews that recompute doctor ratings.
+
+## API overview
+
+| Area | Endpoints |
+| ---- | --------- |
+| Health | `GET /api/health` |
+| Auth | `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `PATCH /api/auth/profile` |
+| Doctors | `GET /api/doctors` (search/filter/sort/paginate), `GET /api/doctors/:id`, `GET /api/doctors/:id/slots`, `GET /api/departments` |
+| Slots (operator) | `POST /api/slots`, `GET /api/slots/mine`, `PATCH /api/slots/:id`, `DELETE /api/slots/:id` |
+| Appointments | `POST /api/appointments`, `GET /api/appointments/mine`, `PATCH /api/appointments/:id/cancel`, `GET /api/appointments/queue`, `PATCH /api/appointments/:id/status`, `POST /api/appointments/:id/prescription` |
+| Payments | `POST /api/payments/init`, `POST /api/payments/mock/confirm`, `GET/POST /api/payments/success\|fail\|cancel`, `POST /api/payments/ipn`, `GET /api/payments/mine`, `GET /api/payments/:transactionId` |
+| Analytics (operator) | `GET /api/analytics/operator` |
+| Admin | `GET /api/admin/analytics`, `GET/PATCH /api/admin/users[/:id]`, `GET /api/admin/doctors`, `PATCH /api/admin/doctors/:id/verify`, `POST/PATCH/DELETE /api/admin/departments[/:id]`, `GET /api/admin/bookings`, `GET /api/admin/transactions` |
+| AI | `POST /api/ai/triage` |
+| Patient extras | `GET/POST/DELETE /api/wishlist[/:doctorId]`, `POST /api/support`, `POST /api/reviews` |
+
+All errors are JSON: `{ "message": "..." }` with a proper HTTP status code.
+
+## Technical challenges
+
+### 1. MongoDB aggregation for operator analytics
+`GET /api/analytics/operator` (`src/routes/analytics.ts`) runs four aggregation pipelines instead of loading documents into memory: `$match` on the doctor, `$group` to compute total revenue (Paid appointments only, via `$cond`), completed count, monthly volume/revenue (grouping on the `YYYY-MM` prefix of the slot date) and status breakdown, then `$project` to shape the response and `$sort` for chart order. Average rating is aggregated from the reviews collection with `$avg` + `$round`. The admin overview reuses the same pattern for platform revenue, top specialties and monthly revenue.
+
+### 2. Slot collision & double-booking prevention
+Two layers (`src/routes/slots.ts`, `src/routes/appointments.ts`). **Collision:** before creating or editing a slot, all of the doctor's slots on that date are checked for time-window overlap (`start < existingEnd && existingStart < end`); an overlap returns `409` with a clear message. **Double-booking:** booking claims the slot atomically with `findOneAndUpdate({ _id, status: "available" }, { $set: { status: "booked" } })` — under concurrency exactly one patient wins and everyone else receives a clean `409`, so a slot can never be sold twice. Cancelling a pending appointment frees the slot again.
+
+### 3. Role-based JWT middleware
+`src/middleware/auth.ts` verifies the Bearer token, loads the user, and enforces roles per route (`requireAuth("patient")`, `requireAuth("operator")`, `requireAuth("admin")`). Missing/invalid tokens get `401`, wrong roles and suspended accounts get `403`. It guards appointments, slots, analytics, payments, wishlist/reviews and every `/api/admin/*` route. Doctor identity for slot/queue operations is always derived from the token, never trusted from the request body.
+
+### 4. Compound query, filtering, sorting & pagination
+`GET /api/doctors` (`src/routes/doctors.ts`) builds a single compound MongoDB filter from any combination of free-text search (`$or` regex across five fields), department, city and fee range (`$gte`/`$lte`), applies one of four sort orders, and paginates with `.skip((page - 1) * limit).limit(limit)`, returning `{ doctors, total, page, pages }`. Only verified + approved doctors match, and each result is enriched with its next available slot in one extra batched query (no N+1).
+
+## Project structure
+
+```
+src/
+  index.ts            # entrypoint: connect DB, auto-seed if empty, listen
+  app.ts              # Express app, CORS, route mounting, health
+  config.ts           # env configuration
+  db.ts               # Atlas or in-memory MongoDB connection
+  models/             # User, Doctor, Department, Slot, Appointment,
+                      # Transaction, Review, SupportTicket, Wishlist
+  middleware/         # JWT role auth, JSON error/404 handlers
+  routes/             # auth, doctors, slots, appointments, payments,
+                      # analytics, admin, ai, misc (wishlist/support/reviews)
+  seed/               # demo dataset + `npm run seed` runner
+  utils/              # helpers, doctor response shaping
+```
