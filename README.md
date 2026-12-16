@@ -46,10 +46,11 @@ npm run seed
 
 ### Environment variables
 
-See `.env.example`. Key variables: `MONGODB_URI`, `JWT_SECRET`, `PORT`, `CLIENT_URL`, `SSLCOMMERZ_STORE_ID`, `SSLCOMMERZ_STORE_PASSWORD`, `SSLCOMMERZ_IS_LIVE` (`false` = sandbox), `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`. Secrets are never logged.
+See `.env.example`. Key variables: `MONGODB_URI`, `JWT_SECRET`, `PORT`, `CLIENT_URL`, `SSLCOMMERZ_STORE_ID`, `SSLCOMMERZ_STORE_PASSWORD`, `SSLCOMMERZ_IS_LIVE` (`false` = sandbox), `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `IMGBB_API_KEY`. Secrets are never logged.
 
 - **Payments:** with SSLCommerz store credentials present, `POST /api/payments/init` creates a real SSLCommerz sandbox session (`https://sandbox.sslcommerz.com/gwprocess/v4/api.php`) with success/fail/cancel/IPN callbacks. Without credentials it returns a mock gateway URL on the client so the full booking → payment → confirmation flow can be demoed offline.
 - **AI triage:** with `GEMINI_API_KEY` present, triage uses the Gemini REST API; otherwise a built-in rule-based engine understands Bangla and English symptom keywords.
+- **Image upload (ImgBB):** with `IMGBB_API_KEY` present, `POST /api/upload/image` accepts `{ image: "<base64 or data URL>", name? }` (JPG/PNG/WebP/GIF, max 5 MB, per-IP rate limit, works pre-auth for the register photo) and proxies it to ImgBB, returning `{ url, displayUrl, deleteUrl, thumbUrl }`. Without the key it returns `503` with a clear message and the client falls back to pasting an image URL. Get a free key: create an account at https://imgbb.com, then open https://api.imgbb.com/ and copy the API key into the server environment (e.g. Render → Environment → `IMGBB_API_KEY`).
 - **Google sign-in:** real Google Identity Services flow — client sends the Google ID token to `POST /api/auth/google`, server verifies it against `GOOGLE_CLIENT_ID` (google-auth-library, no secret needed), find-or-creates the user (new = patient) and returns the same JWT as email login. Set `GOOGLE_CLIENT_ID` here and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` (same value) on the client to activate.
 
 ## Features
@@ -77,6 +78,7 @@ See `.env.example`. Key variables: `MONGODB_URI`, `JWT_SECRET`, `PORT`, `CLIENT_
 | Analytics (operator) | `GET /api/analytics/operator` |
 | Admin | `GET /api/admin/analytics`, `GET/PATCH /api/admin/users[/:id]`, `GET /api/admin/doctors`, `PATCH /api/admin/doctors/:id/verify`, `POST/PATCH/DELETE /api/admin/departments[/:id]`, `GET /api/admin/bookings`, `GET /api/admin/transactions` |
 | AI | `POST /api/ai/triage` |
+| Upload | `POST /api/upload/image` (base64 → ImgBB, 503 when `IMGBB_API_KEY` unset) |
 | Patient extras | `GET/POST/DELETE /api/wishlist[/:doctorId]`, `POST /api/support`, `POST /api/reviews` |
 
 All errors are JSON: `{ "message": "..." }` with a proper HTTP status code.

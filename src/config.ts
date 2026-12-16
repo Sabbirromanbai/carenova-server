@@ -15,6 +15,9 @@ export const config = {
   geminiApiKey: process.env.GEMINI_API_KEY || "",
   googleClientId: process.env.GOOGLE_CLIENT_ID || "",
   googleClientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
+  // ImgBB image upload (profile photos). Empty => upload endpoint returns 503
+  // and the client falls back to pasting an image URL.
+  imgbbApiKey: process.env.IMGBB_API_KEY || "",
 };
 
 export const sslcommerzEnabled = Boolean(

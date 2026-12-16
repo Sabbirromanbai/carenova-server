@@ -11,6 +11,7 @@ import paymentRoutes from "./routes/payments";
 import analyticsRoutes from "./routes/analytics";
 import adminRoutes from "./routes/admin";
 import aiRoutes from "./routes/ai";
+import uploadRoutes from "./routes/upload";
 import miscRoutes from "./routes/misc";
 
 const app = express();
@@ -34,6 +35,10 @@ app.use(
     credentials: true,
   })
 );
+
+// Upload route carries its own 8 MB JSON parser (base64 images), so it must
+// be mounted before the global 1 MB parser below.
+app.use("/api/upload", uploadRoutes);
 
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true })); // SSLCommerz callbacks post form data
