@@ -1,0 +1,203 @@
+import { Router, Response } from "express";
+import { Appointment, publicAppointment } from "../models/Appointment";
+import { Doctor } from "../models/Doctor";
+import { Slot } from "../models/Slot";
+import { AuthRequest, requireAuth } from "../middleware/auth";
+import { asyncHandler, fail, makeBookingRef } from "../utils/helpers";
+import { findDoctorByUser } from "../utils/doctorShape";
+
+const router = Router();
+
+/**
+ * POST /api/appointments { doctorId, slotId, symptoms?, history? } (patient only)
+ *
+ * Technical Challenge 2 (part 2): double-booking prevention.
+ * The slot is claimed atomically (findOneAndUpdate on status='available'),
+ * so two patients racing for the same slot can never both succeed —
+ * the loser gets a clean 409.
+ */
+router.post(
+  "/",
+  requireAuth("patient"),
+  asyncHandler(async (req: AuthRequest, res: Response) => {
+    const { doctorId, slotId, symptoms, history } = req.body || {};
+    if (!doctorId || !slotId) return fail(res, 400, "doctorId and slotId are required.");
+
+    const doctor = await Doctor.findById(doctorId);
+    if (!doctor) return fail(res, 404, "Doctor not found.");
+
+    const slot = await Slot.findById(slotId);
+    if (!slot) return fail(res, 404, "Slot not found.");
+    if (slot.doctorId.toString() !== doctor._id.toString()) {
+      return fail(res, 400, "This slot does not belong to the selected doctor.");
+    }
+
+    // Atomic claim: only succeeds while the slot is still available.
+    const claimed = await Slot.findOneAndUpdate(
+      { _id: slot._id, status: "available" },
+      { $set: { status: "booked" } },
+      { new: true }
+    );
+    if (!claimed) {
+      return fail(
+        res,
+        409,
+        "This slot has already been booked by another patient. Please choose another slot."
+      );
+    }
+
+    // Extra guard: no other live appointment may exist for this slot.
+    const clash = await Appointment.findOne({
+      slotId: slot._id,
+      status: { $in: ["Pending", "Confirmed", "In-Progress"] },
+    });
+    if (clash) {
+      return fail(
+        res,
+        409,
+        "This slot already has a confirmed appointment. Please choose another slot."
+      );
+    }
+
+    let bookingRef = makeBookingRef();
+    while (await Appointment.exists({ bookingRef })) bookingRef = makeBookingRef();
+
+    const appointment = await Appointment.create({
+      bookingRef,
+      patientId: req.user!._id,
+      patientName: req.user!.name,
+      doctorId: doctor._id,
+      doctorName: doctor.name,
+      department: doctor.department,
+      slotId: slot._id,
+      date: slot.date,
+      startTime: slot.startTime,
+      endTime: slot.endTime,
+      mode: slot.mode,
+      fee: slot.fee,
+      status: "Pending",
+      paymentStatus: "Unpaid",
+      symptoms: symptoms || "",
+      history: history || "",
+    });
+    return res.status(201).json({ appointment: publicAppointment(appointment) });
+  })
+);
+
+/** GET /api/appointments/mine (patient) — includes doctor clinic via populate */
+router.get(
+  "/mine",
+  requireAuth("patient"),
+  asyncHandler(async (req: AuthRequest, res: Response) => {
+    const appointments = await Appointment.find({ patientId: req.user!._id })
+      .sort({ createdAt: -1 })
+      .populate("doctorId", "name department clinic city image");
+    return res.json({
+      appointments: appointments.map((a) => {
+        const base = publicAppointment(a);
+        const doc: any = a.doctorId;
+        return {
+          ...base,
+          doctorId: doc?._id?.toString() || base.doctorId,
+          clinic: doc?.clinic || "",
+          city: doc?.city || "",
+          doctorImage: doc?.image || "",
+        };
+      }),
+    });
+  })
+);
+
+/** PATCH /api/appointments/:id/cancel (patient, own, Pending only) — frees the slot */
+router.patch(
+  "/:id/cancel",
+  requireAuth("patient"),
+  asyncHandler(async (req: AuthRequest, res: Response) => {
+    const appointment = await Appointment.findOne({
+      _id: req.params.id,
+      patientId: req.user!._id,
+    });
+    if (!appointment) return fail(res, 404, "Appointment not found.");
+    if (appointment.status !== "Pending") {
+      return fail(
+        res,
+        409,
+        `Only a Pending appointment can be cancelled (current status: ${appointment.status}).`
+      );
+    }
+    appointment.status = "Cancelled";
+    await appointment.save();
+    await Slot.updateOne({ _id: appointment.slotId }, { $set: { status: "available" } });
+    return res.json({ appointment: publicAppointment(appointment) });
+  })
+);
+
+/** GET /api/appointments/queue (operator) — own patients with symptoms/history */
+router.get(
+  "/queue",
+  requireAuth("operator"),
+  asyncHandler(async (req: AuthRequest, res: Response) => {
+    const doctor = await findDoctorByUser(req.user!._id.toString());
+    if (!doctor) return fail(res, 404, "Doctor profile not found for this account.");
+    const appointments = await Appointment.find({ doctorId: doctor._id }).sort({
+      date: 1,
+      startTime: 1,
+    });
+    return res.json({ appointments: appointments.map(publicAppointment) });
+  })
+);
+
+/** PATCH /api/appointments/:id/status { status } (operator) */
+router.patch(
+  "/:id/status",
+  requireAuth("operator"),
+  asyncHandler(async (req: AuthRequest, res: Response) => {
+    const { status } = req.body || {};
+    const allowed = ["Confirmed", "In-Progress", "Completed", "Cancelled"];
+    if (!allowed.includes(status)) {
+      return fail(res, 400, `Status must be one of: ${allowed.join(", ")}.`);
+    }
+    const doctor = await findDoctorByUser(req.user!._id.toString());
+    if (!doctor) return fail(res, 404, "Doctor profile not found for this account.");
+    const appointment = await Appointment.findOne({
+      _id: req.params.id,
+      doctorId: doctor._id,
+    });
+    if (!appointment) return fail(res, 404, "Appointment not found in your queue.");
+    appointment.status = status;
+    await appointment.save();
+    if (status === "Cancelled") {
+      await Slot.updateOne({ _id: appointment.slotId }, { $set: { status: "available" } });
+    }
+    return res.json({ appointment: publicAppointment(appointment) });
+  })
+);
+
+/** POST /api/appointments/:id/prescription { diagnosis, medicines, notes } (operator) */
+router.post(
+  "/:id/prescription",
+  requireAuth("operator"),
+  asyncHandler(async (req: AuthRequest, res: Response) => {
+    const { diagnosis, medicines, notes } = req.body || {};
+    if (!diagnosis && !medicines) {
+      return fail(res, 400, "Diagnosis or medicines are required for a prescription.");
+    }
+    const doctor = await findDoctorByUser(req.user!._id.toString());
+    if (!doctor) return fail(res, 404, "Doctor profile not found for this account.");
+    const appointment = await Appointment.findOne({
+      _id: req.params.id,
+      doctorId: doctor._id,
+    });
+    if (!appointment) return fail(res, 404, "Appointment not found in your queue.");
+    appointment.prescription = {
+      diagnosis: diagnosis || "",
+      medicines: medicines || "",
+      notes: notes || "",
+      createdAt: new Date(),
+    } as any;
+    await appointment.save();
+    return res.json({ appointment: publicAppointment(appointment) });
+  })
+);
+
+export default router;
