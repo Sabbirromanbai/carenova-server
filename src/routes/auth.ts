@@ -1,5 +1,8 @@
 import { Router, Response } from "express";
 import bcrypt from "bcryptjs";
+import crypto from "crypto";
+import { OAuth2Client } from "google-auth-library";
+import { config } from "../config";
 import { User, publicUser } from "../models/User";
 import { Doctor } from "../models/Doctor";
 import { AuthRequest, requireAuth, signToken } from "../middleware/auth";
@@ -89,6 +92,63 @@ router.post(
     if (!user) return fail(res, 401, "Invalid email or password.");
     const ok = await bcrypt.compare(password, user.password);
     if (!ok) return fail(res, 401, "Invalid email or password.");
+    if (user.status === "suspended") {
+      return fail(res, 403, "Your account is suspended. Please contact support.");
+    }
+    return res.json({ token: signToken(user), user: publicUser(user) });
+  })
+);
+
+/**
+ * POST /api/auth/google { credential } -> { token, user }
+ * Verifies a Google Identity Services ID token against GOOGLE_CLIENT_ID
+ * (no client secret needed for ID-token verification), then find-or-creates
+ * the user: existing email logs in as that account, new users are patients.
+ */
+router.post(
+  "/google",
+  asyncHandler(async (req, res: Response) => {
+    if (!config.googleClientId) {
+      return fail(res, 503, "Google sign-in is not configured on the server yet. Please use email login.");
+    }
+    const credential = req.body?.credential || req.body?.idToken;
+    if (!credential || typeof credential !== "string") {
+      return fail(res, 400, "Google credential is required.");
+    }
+
+    let payload;
+    try {
+      const client = new OAuth2Client(config.googleClientId);
+      const ticket = await client.verifyIdToken({ idToken: credential, audience: config.googleClientId });
+      payload = ticket.getPayload();
+    } catch {
+      return fail(res, 401, "Google sign-in could not be verified. Please try again.");
+    }
+    if (!payload?.email || !payload.email_verified) {
+      return fail(res, 401, "Your Google email is not verified.");
+    }
+
+    const email = payload.email.toLowerCase();
+    let user = await User.findOne({ $or: [{ googleId: payload.sub }, { email }] });
+    if (!user) {
+      // Random unusable password: Google users sign in with Google only.
+      const hashed = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 10);
+      user = await User.create({
+        name: payload.name?.trim() || email.split("@")[0],
+        email,
+        password: hashed,
+        role: "patient",
+        image: payload.picture || "",
+        status: "active",
+        googleId: payload.sub,
+        authProvider: "google",
+      });
+    } else {
+      let dirty = false;
+      if (!user.googleId) { user.googleId = payload.sub; dirty = true; }
+      if (!user.image && payload.picture) { user.image = payload.picture; dirty = true; }
+      if (dirty) await user.save();
+    }
     if (user.status === "suspended") {
       return fail(res, 403, "Your account is suspended. Please contact support.");
     }

@@ -50,7 +50,7 @@ See `.env.example`. Key variables: `MONGODB_URI`, `JWT_SECRET`, `PORT`, `CLIENT_
 
 - **Payments:** with SSLCommerz store credentials present, `POST /api/payments/init` creates a real SSLCommerz sandbox session (`https://sandbox.sslcommerz.com/gwprocess/v4/api.php`) with success/fail/cancel/IPN callbacks. Without credentials it returns a mock gateway URL on the client so the full booking → payment → confirmation flow can be demoed offline.
 - **AI triage:** with `GEMINI_API_KEY` present, triage uses the Gemini REST API; otherwise a built-in rule-based engine understands Bangla and English symptom keywords.
-- **Google OAuth:** `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` placeholders are provided for client-side Google sign-in; email + password JWT auth is fully implemented server-side.
+- **Google sign-in:** real Google Identity Services flow — client sends the Google ID token to `POST /api/auth/google`, server verifies it against `GOOGLE_CLIENT_ID` (google-auth-library, no secret needed), find-or-creates the user (new = patient) and returns the same JWT as email login. Set `GOOGLE_CLIENT_ID` here and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` (same value) on the client to activate.
 
 ## Features
 

@@ -12,6 +12,8 @@ export interface IUser extends Document {
   phone: string;
   bio: string;
   status: UserStatus;
+  googleId: string;
+  authProvider: "email" | "google";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -26,6 +28,8 @@ const userSchema = new Schema<IUser>(
     phone: { type: String, default: "" },
     bio: { type: String, default: "" },
     status: { type: String, enum: ["active", "suspended"], default: "active" },
+    googleId: { type: String, default: "", index: true },
+    authProvider: { type: String, enum: ["email", "google"], default: "email" },
   },
   { timestamps: true }
 );
