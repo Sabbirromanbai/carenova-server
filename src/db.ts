@@ -23,7 +23,11 @@ export async function connectDb(): Promise<DbMode> {
     console.log("[db] Connected to MongoDB via MONGODB_URI (Atlas/external).");
   } else {
     const { MongoMemoryServer } = await import("mongodb-memory-server");
-    const server = await MongoMemoryServer.create();
+    // Pin a known-good mongod version so fresh deploys download a binary
+    // that matches modern Ubuntu images (override with MONGOMS_VERSION).
+    const server = await MongoMemoryServer.create({
+      binary: { version: process.env.MONGOMS_VERSION || "8.2.6" },
+    });
     memoryServer = server;
     await mongoose.connect(server.getUri("carenova"));
     dbMode = "memory";
