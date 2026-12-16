@@ -6,6 +6,7 @@ import { config } from "../config";
 import { verifyGoogleCredential, GoogleProfile } from "../utils/googleAuth";
 import { User, publicUser } from "../models/User";
 import { Doctor } from "../models/Doctor";
+import { Department } from "../models/Department";
 import { AuthRequest, requireAuth, signToken } from "../middleware/auth";
 import { asyncHandler, fail, isValidEmail, validatePassword } from "../utils/helpers";
 
@@ -34,14 +35,13 @@ router.post(
     if (role !== undefined && role !== "patient" && role !== "operator") {
       return fail(res, 400, "Role must be 'patient' or 'operator'.");
     }
-    if (finalRole === "operator") {
-      if (!doctor || !doctor.department || doctor.fee === undefined || doctor.fee === null) {
-        return fail(
-          res,
-          400,
-          "Doctor details (department and consultation fee) are required for operator registration."
-        );
-      }
+    const docError = await doctorInputError(finalRole, doctor);
+    if (docError) return fail(res, 400, docError);
+    if (phone !== undefined && phone !== "" && !isValidPhone(phone)) {
+      return fail(res, 400, "Enter a valid mobile number (01XXXXXXXXX).");
+    }
+    if (image !== undefined && image !== "" && !isValidImageUrl(image)) {
+      return fail(res, 400, "Profile image must be a valid http(s) URL.");
     }
 
     const existing = await User.findOne({ email: email.toLowerCase() });
@@ -132,10 +132,43 @@ interface DoctorInput {
   experience?: number | string;
 }
 
-function doctorInputError(role: string, doctor: DoctorInput | undefined): string | null {
+/** BD mobile (01XXXXXXXXX, optional +880) or international +number. */
+export function isValidPhone(phone: unknown): boolean {
+  if (typeof phone !== "string") return false;
+  const p = phone.replace(/[\s-]/g, "");
+  return /^(\+?880|0)1[3-9]\d{8}$/.test(p) || /^\+[1-9]\d{7,14}$/.test(p);
+}
+
+export function isValidImageUrl(image: unknown): boolean {
+  return typeof image === "string" && /^https?:\/\/\S+$/.test(image.trim());
+}
+
+/**
+ * Operator (doctor) registration rules — mirrors the client forms so the
+ * API cannot be used to create fee-less / fake-department doctors.
+ */
+async function doctorInputError(
+  role: string,
+  doctor: DoctorInput | undefined
+): Promise<string | null> {
   if (role !== "operator") return null;
-  if (!doctor || !doctor.department || doctor.fee === undefined || doctor.fee === null) {
-    return "Doctor details (department and consultation fee) are required for operator registration.";
+  if (!doctor || !doctor.department || !String(doctor.department).trim()) {
+    return "Doctors: please choose your department.";
+  }
+  const dept = await Department.findOne({ name: String(doctor.department).trim() });
+  if (!dept) return "Doctors: please choose a valid department from the list.";
+  if (!doctor.specialty || !String(doctor.specialty).trim()) {
+    return "Doctors: please add your specialty title.";
+  }
+  if (!doctor.bmdc || !String(doctor.bmdc).trim()) {
+    return "Doctors: BMDC / license number is required for verification.";
+  }
+  const fee = Number(doctor.fee);
+  if (doctor.fee === undefined || doctor.fee === null || Number.isNaN(fee) || fee <= 0) {
+    return "Doctors: please set a valid consultation fee.";
+  }
+  if (!doctor.clinic || !String(doctor.clinic).trim()) {
+    return "Doctors: please add your clinic / hospital affiliation.";
   }
   return null;
 }
@@ -217,7 +250,7 @@ router.post(
       if (role !== "patient" && role !== "operator") {
         return fail(res, 400, "Role must be 'patient' or 'operator'.");
       }
-      const docError = doctorInputError(role, doctor);
+      const docError = await doctorInputError(role, doctor);
       if (docError) return fail(res, 400, docError);
       const user = await createGoogleAccount(profile, role, doctor, typeof image === "string" ? image : "");
       return res.status(201).json({ token: signToken(user), user: publicUser(user) });
@@ -261,7 +294,7 @@ router.post(
     if (role !== "patient" && role !== "operator") {
       return fail(res, 400, "Role must be 'patient' or 'operator'.");
     }
-    const docError = doctorInputError(role, doctor);
+    const docError = await doctorInputError(role, doctor);
     if (docError) return fail(res, 400, docError);
 
     const profile: GoogleProfile = {
@@ -297,6 +330,15 @@ router.patch(
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const { name, phone, bio, image } = req.body || {};
     const user = req.user!;
+    if (name !== undefined && (typeof name !== "string" || !name.trim())) {
+      return fail(res, 400, "Your name cannot be empty.");
+    }
+    if (typeof phone === "string" && phone.trim() && !isValidPhone(phone)) {
+      return fail(res, 400, "Enter a valid mobile number (01XXXXXXXXX).");
+    }
+    if (typeof image === "string" && image.trim() && !isValidImageUrl(image)) {
+      return fail(res, 400, "Profile image must be a valid http(s) URL.");
+    }
     if (typeof name === "string" && name.trim()) user.name = name.trim();
     if (typeof phone === "string") user.phone = phone;
     if (typeof bio === "string") user.bio = bio;

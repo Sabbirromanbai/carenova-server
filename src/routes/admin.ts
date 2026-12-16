@@ -4,7 +4,7 @@ import { Doctor, publicDoctor } from "../models/Doctor";
 import { Department } from "../models/Department";
 import { Appointment, publicAppointment } from "../models/Appointment";
 import { Transaction, publicTransaction } from "../models/Transaction";
-import { requireAuth } from "../middleware/auth";
+import { AuthRequest, requireAuth } from "../middleware/auth";
 import { asyncHandler, fail } from "../utils/helpers";
 
 const router = Router();
@@ -92,8 +92,14 @@ router.get(
 /** PATCH /api/admin/users/:id { role?, status? } */
 router.patch(
   "/users/:id",
-  asyncHandler(async (req, res: Response) => {
+  asyncHandler(async (req: AuthRequest, res: Response) => {
     const { role, status } = req.body || {};
+    if (role === undefined && status === undefined) {
+      return fail(res, 400, "Nothing to update — send a role or a status.");
+    }
+    if (req.user && req.user._id.toString() === req.params.id) {
+      return fail(res, 403, "You cannot change your own role or suspend your own account.");
+    }
     const user = await User.findById(req.params.id);
     if (!user) return fail(res, 404, "User not found.");
     if (role !== undefined) {
@@ -137,6 +143,9 @@ router.patch(
   "/doctors/:id/verify",
   asyncHandler(async (req, res: Response) => {
     const { verified, status } = req.body || {};
+    if (typeof verified !== "boolean" && status === undefined) {
+      return fail(res, 400, "Nothing to update — send verified or a status.");
+    }
     const doctor = await Doctor.findById(req.params.id);
     if (!doctor) return fail(res, 404, "Doctor not found.");
     if (typeof verified === "boolean") doctor.verified = verified;
@@ -216,13 +225,19 @@ router.delete(
   })
 );
 
-/** GET /api/admin/bookings?page&limit */
+/** GET /api/admin/bookings?page&limit&status&search */
 router.get(
   "/bookings",
   asyncHandler(async (req, res: Response) => {
     const { page, limit, skip } = paging(req);
-    const total = await Appointment.countDocuments();
-    const bookings = await Appointment.find().sort({ createdAt: -1 }).skip(skip).limit(limit);
+    const filter: Record<string, unknown> = {};
+    if (req.query.status) filter.status = req.query.status;
+    if (req.query.search) {
+      const rx = new RegExp(String(req.query.search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+      filter.$or = [{ patientName: rx }, { doctorName: rx }, { bookingRef: rx }, { department: rx }];
+    }
+    const total = await Appointment.countDocuments(filter);
+    const bookings = await Appointment.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit);
     return res.json({
       bookings: bookings.map(publicAppointment),
       total,
@@ -237,8 +252,10 @@ router.get(
   "/transactions",
   asyncHandler(async (req, res: Response) => {
     const { page, limit, skip } = paging(req);
-    const total = await Transaction.countDocuments();
-    const transactions = await Transaction.find()
+    const filter: Record<string, unknown> = {};
+    if (req.query.status) filter.status = req.query.status;
+    const total = await Transaction.countDocuments(filter);
+    const transactions = await Transaction.find(filter)
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit);

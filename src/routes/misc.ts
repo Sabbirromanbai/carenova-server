@@ -96,8 +96,11 @@ router.post(
     const { doctorId, rating, comment } = req.body || {};
     if (!doctorId) return fail(res, 400, "doctorId is required.");
     const value = Number(rating);
-    if (Number.isNaN(value) || value < 1 || value > 5) {
-      return fail(res, 400, "Rating must be a number between 1 and 5.");
+    if (Number.isNaN(value) || !Number.isInteger(value) || value < 1 || value > 5) {
+      return fail(res, 400, "Rating must be a whole number between 1 and 5.");
+    }
+    if (!comment || !String(comment).trim()) {
+      return fail(res, 400, "Please write a short review first.");
     }
     const doctor = await Doctor.findById(doctorId);
     if (!doctor) return fail(res, 404, "Doctor not found.");
@@ -107,7 +110,7 @@ router.post(
       patientId: req.user!._id,
       patientName: req.user!.name,
       rating: value,
-      comment: comment || "",
+      comment: String(comment).trim(),
     });
 
     // Recompute the doctor's public rating from all stored reviews,

@@ -1,9 +1,9 @@
 import { Router, Response } from "express";
 import { Appointment, publicAppointment } from "../models/Appointment";
-import { Doctor } from "../models/Doctor";
+import { Doctor, PUBLIC_DOCTOR_FILTER } from "../models/Doctor";
 import { Slot } from "../models/Slot";
 import { AuthRequest, requireAuth } from "../middleware/auth";
-import { asyncHandler, fail, makeBookingRef } from "../utils/helpers";
+import { asyncHandler, fail, makeBookingRef, todayStr } from "../utils/helpers";
 import { findDoctorByUser } from "../utils/doctorShape";
 
 const router = Router();
@@ -22,14 +22,21 @@ router.post(
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const { doctorId, slotId, symptoms, history } = req.body || {};
     if (!doctorId || !slotId) return fail(res, 400, "doctorId and slotId are required.");
+    if (!symptoms || !String(symptoms).trim()) {
+      return fail(res, 400, "Please briefly describe your symptoms for the doctor.");
+    }
 
-    const doctor = await Doctor.findById(doctorId);
+    // Only verified, approved doctors can be booked (never pending/suspended).
+    const doctor = await Doctor.findOne({ _id: doctorId, ...PUBLIC_DOCTOR_FILTER });
     if (!doctor) return fail(res, 404, "Doctor not found.");
 
     const slot = await Slot.findById(slotId);
     if (!slot) return fail(res, 404, "Slot not found.");
     if (slot.doctorId.toString() !== doctor._id.toString()) {
       return fail(res, 400, "This slot does not belong to the selected doctor.");
+    }
+    if (slot.date < todayStr()) {
+      return fail(res, 409, "This slot is in the past. Please choose an upcoming slot.");
     }
 
     // Atomic claim: only succeeds while the slot is still available.
@@ -77,7 +84,7 @@ router.post(
       fee: slot.fee,
       status: "Pending",
       paymentStatus: "Unpaid",
-      symptoms: symptoms || "",
+      symptoms: String(symptoms).trim(),
       history: history || "",
     });
     return res.status(201).json({ appointment: publicAppointment(appointment) });

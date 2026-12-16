@@ -19,8 +19,9 @@ async function markPaid(transactionId: string) {
     txn.status = "Paid";
     txn.paidAt = new Date();
     await txn.save();
+    // Never resurrect a Cancelled/Completed appointment via a late callback.
     await Appointment.updateOne(
-      { _id: txn.appointmentId },
+      { _id: txn.appointmentId, status: { $nin: ["Cancelled", "Completed"] } },
       { $set: { paymentStatus: "Paid", status: "Confirmed" } }
     );
   }
@@ -57,6 +58,9 @@ router.post(
     }
     if (appointment.status === "Cancelled") {
       return fail(res, 409, "A cancelled appointment cannot be paid for.");
+    }
+    if (appointment.status === "Completed") {
+      return fail(res, 409, "This consultation is already completed.");
     }
 
     const transactionId = makeTransactionId();
@@ -214,6 +218,15 @@ router.post(
     if (typeof details === "string") return fail(res, 400, details);
     const txn = await Transaction.findOne({ transactionId, patientId: req.user!._id });
     if (!txn) return fail(res, 404, "Transaction not found.");
+    if (txn.status !== "Pending") {
+      return fail(
+        res,
+        409,
+        txn.status === "Paid"
+          ? "This payment has already been completed."
+          : `This payment was ${txn.status.toLowerCase()} and cannot be completed. Please start a new payment.`
+      );
+    }
     txn.method = details.method;
     txn.maskedAccount = details.maskedAccount;
     await txn.save();
@@ -240,6 +253,17 @@ router.post(
  */
 function callbackHandler(kind: "success" | "fail" | "cancel") {
   return asyncHandler(async (req: Request, res: Response) => {
+    // Callbacks are only honoured when a real SSLCommerz store is configured.
+    // In mock mode they must never mark anything paid — the validated mock
+    // checkout (POST /mock/confirm) is the only way to complete a payment.
+    if (!sslcommerzEnabled) {
+      const tid =
+        (req.body?.tran_id as string) || (req.query?.tran_id as string) ||
+        (req.body?.transactionId as string) || (req.query?.transactionId as string) || "";
+      return res.redirect(
+        `${config.clientUrl}/payment/fail?transactionId=${encodeURIComponent(tid)}`
+      );
+    }
     const transactionId =
       (req.body?.tran_id as string) ||
       (req.query?.tran_id as string) ||
@@ -269,7 +293,7 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const transactionId = (req.body?.tran_id as string) || "";
     const status = String(req.body?.status || "").toUpperCase();
-    if (transactionId) {
+    if (sslcommerzEnabled && transactionId) {
       if (status === "VALID" || status === "VALIDATED") await markPaid(transactionId);
       else if (status === "FAILED") await markFailed(transactionId, "Failed");
       else if (status === "CANCELLED") await markFailed(transactionId, "Cancelled");

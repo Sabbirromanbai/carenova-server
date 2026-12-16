@@ -1,7 +1,7 @@
 import { Router, Response } from "express";
 import { Slot, publicSlot } from "../models/Slot";
 import { AuthRequest, requireAuth } from "../middleware/auth";
-import { asyncHandler, fail, timeToMinutes } from "../utils/helpers";
+import { asyncHandler, fail, timeToMinutes, todayStr } from "../utils/helpers";
 import { findDoctorByUser } from "../utils/doctorShape";
 
 const router = Router();
@@ -21,13 +21,19 @@ async function myDoctor(req: AuthRequest, res: Response) {
 function validateSlotInput(body: any): string | null {
   const { date, startTime, endTime, fee, mode } = body || {};
   if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return "A valid date (YYYY-MM-DD) is required.";
+  const parsed = new Date(`${date}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
+    return "A valid calendar date is required.";
+  }
+  if (date < todayStr()) return "Slot date cannot be in the past.";
   const start = timeToMinutes(startTime);
   const end = timeToMinutes(endTime);
   if (start === null || end === null) return "Valid startTime and endTime (HH:MM) are required.";
   if (end <= start) return "endTime must be after startTime.";
-  if (fee === undefined || fee === null || Number.isNaN(Number(fee)) || Number(fee) < 0) {
-    return "A valid consultation fee is required.";
+  if (fee === undefined || fee === null || Number.isNaN(Number(fee)) || Number(fee) <= 0) {
+    return "Please set a valid consultation fee (more than ৳0).";
   }
+  if (Number(fee) > 100000) return "Consultation fee looks too large — please check it.";
   if (mode !== undefined && mode !== "Online" && mode !== "In-Person") {
     return "Mode must be 'Online' or 'In-Person'.";
   }
