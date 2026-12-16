@@ -10,7 +10,7 @@ export interface AuthRequest extends Request {
 
 export function signToken(user: IUser): string {
   return jwt.sign(
-    { sub: user._id.toString(), email: user.email, role: user.role },
+    { sub: user._id.toString(), email: user.email, role: user.role, purpose: "auth" },
     config.jwtSecret,
     { expiresIn: "7d" }
   );
@@ -29,13 +29,21 @@ export function requireAuth(...roles: Role[]) {
       const token = header.startsWith("Bearer ") ? header.slice(7) : "";
       if (!token) return fail(res, 401, "Authentication required. Please log in.");
 
-      let payload: { sub?: string };
+      let payload: { sub?: string; purpose?: string };
       try {
-        payload = jwt.verify(token, config.jwtSecret) as { sub?: string };
+        payload = jwt.verify(token, config.jwtSecret) as { sub?: string; purpose?: string };
       } catch {
         return fail(res, 401, "Invalid or expired token. Please log in again.");
       }
-      if (!payload.sub) return fail(res, 401, "Invalid token payload.");
+      // Tokens minted for another purpose (e.g. the short-lived Google
+      // role-selection token) are never auth tokens. Legacy auth tokens
+      // issued before the purpose claim existed have no purpose and pass.
+      if (payload.purpose && payload.purpose !== "auth") {
+        return fail(res, 401, "Invalid token. Please log in again.");
+      }
+      if (!payload.sub || !/^[a-f\d]{24}$/i.test(payload.sub)) {
+        return fail(res, 401, "Invalid token payload.");
+      }
 
       const user = await User.findById(payload.sub);
       if (!user) return fail(res, 401, "Account no longer exists.");

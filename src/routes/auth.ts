@@ -1,8 +1,9 @@
 import { Router, Response } from "express";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
-import { OAuth2Client } from "google-auth-library";
+import jwt from "jsonwebtoken";
 import { config } from "../config";
+import { verifyGoogleCredential, GoogleProfile } from "../utils/googleAuth";
 import { User, publicUser } from "../models/User";
 import { Doctor } from "../models/Doctor";
 import { AuthRequest, requireAuth, signToken } from "../middleware/auth";
@@ -100,11 +101,95 @@ router.post(
 );
 
 /**
- * POST /api/auth/google { credential } -> { token, user }
- * Verifies a Google Identity Services ID token against GOOGLE_CLIENT_ID
- * (no client secret needed for ID-token verification), then find-or-creates
- * the user: existing email logs in as that account, new users are patients.
+ * Google sign-in with explicit role choice for new users.
+ *
+ * POST /api/auth/google { credential, role?, doctor?, image? }
+ *   - Existing account (matched by googleId or email): logs in as that
+ *     account. The stored role is always preserved — a doctor/admin who
+ *     signs in with Google is never downgraded to patient.
+ *   - New user WITH a role: account is created immediately (operator gets a
+ *     pending-verification Doctor profile, same as email registration).
+ *   - New user WITHOUT a role: nothing is created. Returns
+ *     { needsRole: true, profile: { name, email, image }, roleToken } where
+ *     roleToken is a short-lived (10 min) signed JWT (purpose=google-role)
+ *     carrying the verified Google profile, so the client can ask
+ *     Patient vs Doctor and finish via /google/complete without
+ *     re-verifying the Google ID token.
+ *
+ * POST /api/auth/google/complete { roleToken, role, doctor?, image?, phone? }
+ *   Verifies the role token, creates the account with the chosen role and
+ *   returns the normal { token, user }. The role token is single-purpose:
+ *   requireAuth rejects it as an auth token.
  */
+
+interface DoctorInput {
+  department?: string;
+  specialty?: string;
+  bmdc?: string;
+  fee?: number | string;
+  clinic?: string;
+  city?: string;
+  experience?: number | string;
+}
+
+function doctorInputError(role: string, doctor: DoctorInput | undefined): string | null {
+  if (role !== "operator") return null;
+  if (!doctor || !doctor.department || doctor.fee === undefined || doctor.fee === null) {
+    return "Doctor details (department and consultation fee) are required for operator registration.";
+  }
+  return null;
+}
+
+async function createGoogleAccount(
+  profile: GoogleProfile,
+  role: "patient" | "operator",
+  doctor: DoctorInput | undefined,
+  image: string
+) {
+  // Random unusable password: Google users sign in with Google only.
+  const hashed = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 10);
+  const user = await User.create({
+    name: profile.name,
+    email: profile.email,
+    password: hashed,
+    role,
+    image: image || profile.picture || "",
+    status: "active",
+    googleId: profile.sub,
+    authProvider: "google",
+  });
+  if (role === "operator" && doctor) {
+    await Doctor.create({
+      userId: user._id,
+      name: user.name.startsWith("Dr.") ? user.name : `Dr. ${user.name}`,
+      department: doctor.department,
+      specialty: doctor.specialty || "",
+      bmdc: doctor.bmdc || "",
+      fee: Number(doctor.fee) || 0,
+      clinic: doctor.clinic || "",
+      city: doctor.city || "",
+      image: image || profile.picture || "",
+      experience: Number(doctor.experience) || 0,
+      verified: false,
+      status: "pending",
+      bio: "",
+    });
+  }
+  return user;
+}
+
+/** Existing-account Google login: link googleId/photo, never touch the role. */
+async function loginExistingGoogleUser(res: Response, user: InstanceType<typeof User>, profile: GoogleProfile) {
+  if (user.status === "suspended") {
+    return fail(res, 403, "Your account is suspended. Please contact support.");
+  }
+  let dirty = false;
+  if (!user.googleId) { user.googleId = profile.sub; dirty = true; }
+  if (!user.image && profile.picture) { user.image = profile.picture; dirty = true; }
+  if (dirty) await user.save();
+  return res.json({ token: signToken(user), user: publicUser(user) });
+}
+
 router.post(
   "/google",
   asyncHandler(async (req, res: Response) => {
@@ -116,43 +201,83 @@ router.post(
       return fail(res, 400, "Google credential is required.");
     }
 
-    let payload;
+    let profile: GoogleProfile;
     try {
-      const client = new OAuth2Client(config.googleClientId);
-      const ticket = await client.verifyIdToken({ idToken: credential, audience: config.googleClientId });
-      payload = ticket.getPayload();
+      profile = await verifyGoogleCredential(credential);
     } catch {
       return fail(res, 401, "Google sign-in could not be verified. Please try again.");
     }
-    if (!payload?.email || !payload.email_verified) {
-      return fail(res, 401, "Your Google email is not verified.");
+
+    const existing = await User.findOne({ $or: [{ googleId: profile.sub }, { email: profile.email }] });
+    if (existing) return loginExistingGoogleUser(res, existing, profile);
+
+    // New user: create only when a role was explicitly supplied.
+    const { role, doctor, image } = req.body || {};
+    if (role !== undefined) {
+      if (role !== "patient" && role !== "operator") {
+        return fail(res, 400, "Role must be 'patient' or 'operator'.");
+      }
+      const docError = doctorInputError(role, doctor);
+      if (docError) return fail(res, 400, docError);
+      const user = await createGoogleAccount(profile, role, doctor, typeof image === "string" ? image : "");
+      return res.status(201).json({ token: signToken(user), user: publicUser(user) });
     }
 
-    const email = payload.email.toLowerCase();
-    let user = await User.findOne({ $or: [{ googleId: payload.sub }, { email }] });
-    if (!user) {
-      // Random unusable password: Google users sign in with Google only.
-      const hashed = await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 10);
-      user = await User.create({
-        name: payload.name?.trim() || email.split("@")[0],
-        email,
-        password: hashed,
-        role: "patient",
-        image: payload.picture || "",
-        status: "active",
-        googleId: payload.sub,
-        authProvider: "google",
-      });
-    } else {
-      let dirty = false;
-      if (!user.googleId) { user.googleId = payload.sub; dirty = true; }
-      if (!user.image && payload.picture) { user.image = payload.picture; dirty = true; }
-      if (dirty) await user.save();
+    const roleToken = jwt.sign(
+      {
+        purpose: "google-role",
+        sub: profile.sub,
+        email: profile.email,
+        name: profile.name,
+        picture: profile.picture,
+      },
+      config.jwtSecret,
+      { expiresIn: "10m" }
+    );
+    return res.json({
+      needsRole: true,
+      profile: { name: profile.name, email: profile.email, image: profile.picture },
+      roleToken,
+    });
+  })
+);
+
+router.post(
+  "/google/complete",
+  asyncHandler(async (req, res: Response) => {
+    const { roleToken, role, doctor, image } = req.body || {};
+    if (!roleToken || typeof roleToken !== "string") {
+      return fail(res, 400, "Role token is required. Please sign in with Google again.");
     }
-    if (user.status === "suspended") {
-      return fail(res, 403, "Your account is suspended. Please contact support.");
+    let payload: { purpose?: string; sub?: string; email?: string; name?: string; picture?: string };
+    try {
+      payload = jwt.verify(roleToken, config.jwtSecret) as typeof payload;
+    } catch {
+      return fail(res, 401, "Your Google sign-up session expired. Please sign in with Google again.");
     }
-    return res.json({ token: signToken(user), user: publicUser(user) });
+    if (payload.purpose !== "google-role" || !payload.sub || !payload.email) {
+      return fail(res, 401, "Invalid sign-up token. Please sign in with Google again.");
+    }
+    if (role !== "patient" && role !== "operator") {
+      return fail(res, 400, "Role must be 'patient' or 'operator'.");
+    }
+    const docError = doctorInputError(role, doctor);
+    if (docError) return fail(res, 400, docError);
+
+    const profile: GoogleProfile = {
+      sub: payload.sub,
+      email: payload.email.toLowerCase(),
+      name: payload.name?.trim() || payload.email.split("@")[0],
+      picture: payload.picture || "",
+    };
+
+    // Double-submit / account created meanwhile: log in as the existing
+    // account instead of erroring or changing its role.
+    const existing = await User.findOne({ $or: [{ googleId: profile.sub }, { email: profile.email }] });
+    if (existing) return loginExistingGoogleUser(res, existing, profile);
+
+    const user = await createGoogleAccount(profile, role, doctor, typeof image === "string" ? image : "");
+    return res.status(201).json({ token: signToken(user), user: publicUser(user) });
   })
 );
 
