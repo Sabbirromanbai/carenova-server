@@ -9,6 +9,12 @@ import { seedAll } from "./seed";
  * which is only useful as a smoke test (the server auto-seeds on boot).
  */
 async function main() {
+  // Destructive reseed guard: never wipe a production database by accident.
+  if (process.env.NODE_ENV === "production" && process.env.ALLOW_DESTRUCTIVE_SEED !== "true") {
+    throw new Error(
+      "Refusing destructive seed in production. Set ALLOW_DESTRUCTIVE_SEED=true only if you really mean to wipe and reseed."
+    );
+  }
   await connectDb();
   const collections = await mongoose.connection.db!.collections();
   for (const c of collections) await c.deleteMany({});

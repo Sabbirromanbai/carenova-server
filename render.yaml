@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: carenova-server
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MONGODB_URI
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: CLIENT_URL
+        value: https://carenova-client.vercel.app
+      - key: SERVER_URL
+        value: https://carenova-server.onrender.com
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: IMGBB_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SSLCOMMERZ_STORE_ID
+        sync: false
+      - key: SSLCOMMERZ_STORE_PASSWORD
+        sync: false
+      - key: SSLCOMMERZ_IS_LIVE
+        value: "false"

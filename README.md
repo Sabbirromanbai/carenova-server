@@ -33,7 +33,7 @@ npm run build
 npm start
 ```
 
-Seed (clears and re-seeds demo data in the configured database):
+Seed (DESTRUCTIVE — clears and re-seeds demo data in the configured database; refused in production unless `ALLOW_DESTRUCTIVE_SEED=true`):
 
 ```bash
 npm run seed
@@ -42,28 +42,29 @@ npm run seed
 ### Database: zero-config by default
 
 - If `MONGODB_URI` is set (e.g. MongoDB Atlas), the server connects to it.
-- If it is **not** set, the server automatically starts an in-memory MongoDB via `mongodb-memory-server` and seeds the full demo dataset (6 departments, 14 verified doctors, 2 pending doctors, 7 days of slots, appointments, payments, reviews). This makes the API runnable anywhere — local machine or free-tier deploy — with no database setup. `GET /api/health` reports which mode is active (`"db": "memory" | "atlas"`).
+- In **development only**, if it is not set, the server starts an in-memory MongoDB via `mongodb-memory-server` and seeds the full demo dataset (6 departments, 14 verified doctors, 2 pending doctors, 7 days of slots, appointments, payments, reviews).
+- In **production** (`NODE_ENV=production`) the server refuses to boot without `MONGODB_URI`, `JWT_SECRET` and `CLIENT_URL` — it never silently falls back to in-memory data. `GET /api/health` reports the active mode (`"db": "memory" | "atlas"`) and returns `503` if the database connection drops.
 
 ### Environment variables
 
-See `.env.example`. Key variables: `MONGODB_URI`, `JWT_SECRET`, `PORT`, `CLIENT_URL`, `SSLCOMMERZ_STORE_ID`, `SSLCOMMERZ_STORE_PASSWORD`, `SSLCOMMERZ_IS_LIVE` (`false` = sandbox), `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `IMGBB_API_KEY`. Secrets are never logged.
+See `.env.example`. Key variables: `MONGODB_URI`, `JWT_SECRET`, `PORT`, `CLIENT_URL`, `SERVER_URL` (public API origin used for payment callbacks), `SSLCOMMERZ_STORE_ID`, `SSLCOMMERZ_STORE_PASSWORD`, `SSLCOMMERZ_IS_LIVE` (`false` = sandbox), `GEMINI_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `IMGBB_API_KEY`. Secrets are never logged.
 
 - **Payments:** with SSLCommerz store credentials present, `POST /api/payments/init` creates a real SSLCommerz sandbox session (`https://sandbox.sslcommerz.com/gwprocess/v4/api.php`) with success/fail/cancel/IPN callbacks. Without credentials it returns a mock gateway URL on the client so the full booking → payment → confirmation flow can be demoed offline.
 - **AI triage:** with `GEMINI_API_KEY` present, triage uses the Gemini REST API; otherwise a built-in rule-based engine understands Bangla and English symptom keywords.
-- **Image upload (ImgBB):** with `IMGBB_API_KEY` present, `POST /api/upload/image` accepts `{ image: "<base64 or data URL>", name? }` (JPG/PNG/WebP/GIF, max 5 MB, per-IP rate limit, works pre-auth for the register photo) and proxies it to ImgBB, returning `{ url, displayUrl, deleteUrl, thumbUrl }`. Without the key it returns `503` with a clear message and the client falls back to pasting an image URL. Get a free key: create an account at https://imgbb.com, then open https://api.imgbb.com/ and copy the API key into the server environment (e.g. Render → Environment → `IMGBB_API_KEY`).
-- **Google sign-in:** real Google Identity Services flow — client sends the Google ID token to `POST /api/auth/google`, server verifies it against `GOOGLE_CLIENT_ID` (google-auth-library, no secret needed), find-or-creates the user (new = patient) and returns the same JWT as email login. Set `GOOGLE_CLIENT_ID` here and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` (same value) on the client to activate.
+- **Image upload (ImgBB):** with `IMGBB_API_KEY` present, `POST /api/upload/image` accepts `{ image: "<base64 or data URL>", name? }` (JPG/PNG/WebP/GIF, max 5 MB, per-IP rate limit, works pre-auth for the register photo) and proxies it to ImgBB, returning `{ url, displayUrl, thumbUrl }`. Without the key it returns `503` with a clear message and the client falls back to pasting an image URL. Get a free key: create an account at https://imgbb.com, then open https://api.imgbb.com/ and copy the API key into the server environment (e.g. Render → Environment → `IMGBB_API_KEY`).
+- **Google sign-in:** real Google Identity Services flow — client sends the Google ID token to `POST /api/auth/google`, server verifies it against `GOOGLE_CLIENT_ID` (google-auth-library, no secret needed), find-or-creates the user (new users choose Patient or Doctor role; doctors start pending verification) and returns the same JWT as email login. Set `GOOGLE_CLIENT_ID` here and `NEXT_PUBLIC_GOOGLE_CLIENT_ID` (same value) on the client to activate.
 
 ## Features
 
 - **Auth & roles** — register as patient or doctor (operator), login, profile update; password rule (≥6 chars, ≥1 uppercase, ≥1 lowercase); suspended accounts blocked; JWT middleware returns `401` (no/invalid token) and `403` (wrong role).
 - **Doctor discovery** — compound search across name/specialty/department/clinic/city, department + city + min/max fee filters, sorting (rating, fee, experience) and `skip()/limit()` pagination. Only verified + approved doctors are public; each card includes the next available slot.
 - **Slots** — operators create/edit/delete slots (doctor identity auto-injected from the token); overlapping slots for the same doctor are rejected with a clean `409`.
-- **Appointments** — atomic slot claiming prevents double-booking (`409` for the loser), booking references (`CN-XXXXXX`), patient cancellation of pending bookings frees the slot, operator queue with symptoms/history, status flow Pending → Confirmed → In-Progress → Completed, digital prescriptions.
-- **Payments** — SSLCommerz sandbox session init, mock gateway fallback, success/fail/cancel + IPN handlers, transaction records with booking ref, amount, status and timestamps; paying confirms the appointment.
+- **Appointments** — atomic slot claiming prevents double-booking (`409` for the loser), booking references (`CN-XXXXXX`), patient cancellation of pending bookings frees the slot, operator queue with symptoms/history, status flow Pending → Confirmed (paid) → In-Progress → Completed with enforced transitions, attendance marking, digital prescriptions.
+- **Payments** — SSLCommerz session init (sandbox by default), clearly-labelled demo checkout fallback when gateway credentials are absent, success/fail/cancel + IPN handlers with validation-API verification (amount/currency/transaction match) before any transaction is marked Paid, duplicate-payment protection, transaction records with booking ref, amount, status and timestamps; paying confirms the appointment.
 - **Analytics** — operator earnings via MongoDB aggregation; admin global overview (revenue, users, doctors, active appointments, top specialties, monthly revenue).
 - **Admin** — user management (role/status), doctor verification (approve/reject/suspend, BMDC license visible), department CRUD, all bookings, transaction audit — all paginated where lists are long.
 - **AI health triage** — symptom message (Bangla or English) → recommended department, urgency level, top 3 verified specialists and a safety disclaimer (emergency symptoms advise calling 999).
-- **Extras** — saved-specialists wishlist, support tickets from the contact form, patient reviews that recompute doctor ratings.
+- **Extras** — saved-specialists wishlist, support tickets from the contact form, patient reviews (one per patient per doctor, after a completed consultation) that recompute doctor ratings.
 
 ## API overview
 
@@ -113,3 +114,9 @@ src/
   seed/               # demo dataset + `npm run seed` runner
   utils/              # helpers, doctor response shaping
 ```
+
+## Known limitations
+
+- Without SSLCommerz store credentials the payment flow uses the demo checkout (test mode, no real money); add sandbox credentials to exercise the real gateway.
+- Rate limiting is in-memory per instance (fine for a single free-tier instance).
+- JWT sessions last 7 days and are stored client-side; there is no server-side revocation list.
