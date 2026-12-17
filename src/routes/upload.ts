@@ -6,7 +6,7 @@ import { fail } from "../utils/helpers";
  * Image upload via ImgBB (https://api.imgbb.com/1/upload).
  *
  * POST /api/upload/image   { image: "<base64 or data URL>", name?: string }
- *   -> 200 { url, displayUrl, deleteUrl, thumbUrl }
+ *   -> 200 { url, displayUrl, thumbUrl }
  *   -> 503 when IMGBB_API_KEY is not configured (client falls back to URL paste)
  *
  * The endpoint is intentionally unauthenticated: the register page uploads a
@@ -24,8 +24,8 @@ const RATE_WINDOW_MS = 15 * 60 * 1000;
 const hits = new Map<string, number[]>();
 
 function clientIp(req: Request): string {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.trim()) return fwd.split(",")[0].trim();
+  // trust proxy=1 is set in app.ts, so req.ip is the real client IP and
+  // cannot be spoofed by rotating X-Forwarded-For ourselves.
   return req.ip || req.socket.remoteAddress || "unknown";
 }
 
@@ -140,7 +140,6 @@ async function uploadImage(req: Request, res: Response): Promise<Response> {
   return res.json({
     url: data.data.url,
     displayUrl: data.data.display_url || data.data.url,
-    deleteUrl: data.data.delete_url || null,
     thumbUrl: data.data.thumb?.url || null,
   });
 }

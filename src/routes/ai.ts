@@ -3,6 +3,7 @@ import { Doctor, PUBLIC_DOCTOR_FILTER } from "../models/Doctor";
 import { asyncHandler, fail } from "../utils/helpers";
 import { shapeDoctors } from "../utils/doctorShape";
 import { config } from "../config";
+import { rateLimit } from "../middleware/rateLimit";
 
 const router = Router();
 
@@ -16,14 +17,15 @@ export type TriageLang = "en" | "bn";
 /** Bangla script, or common Banglish words, => answer in Bangla. Else English. */
 export function detectLang(raw: string): TriageLang {
   if (/[\u0980-\u09FF]/.test(raw)) return "bn";
-  const m = ` ${raw.toLowerCase()} `;
+  // Word-boundary matching so English "headache"/"major" are not Banglish.
+  const words = new Set(raw.toLowerCase().split(/[^a-z]+/).filter(Boolean));
   const banglish = [
-    "amar", "amr", "betha", "byatha", "jor", "matha", "buke", "buk ", "shash", "sas ",
-    "baccha", "bacha", "sishu", "kashi", "sordi", "pet ", "pete", "hatu", "komor",
-    "chulkani", "gaye", "hocche", "hoche", "ache", "nai", "daktar", "doctor dekha",
-    "bomi", "durbol", "chokh", "kan ", "gola", "hat ", "pa ", "paye", "hate",
+    "amar", "amr", "betha", "byatha", "jor", "matha", "buke", "buk", "shash", "sas",
+    "baccha", "bacha", "sishu", "kashi", "sordi", "pet", "pete", "hatu", "komor",
+    "chulkani", "gaye", "hocche", "hoche", "ache", "nai", "daktar",
+    "bomi", "durbol", "chokh", "kan", "gola", "hat", "pa", "paye", "hate",
   ];
-  return banglish.some((w) => m.includes(w)) ? "bn" : "en";
+  return banglish.some((w) => words.has(w)) ? "bn" : "en";
 }
 
 const DEPT_BN: Record<string, string> = {
@@ -231,10 +233,11 @@ The patient wrote in ${lang === "bn" ? "Bangla" : "English"} — the reply MUST 
  */
 router.post(
   "/triage",
+  rateLimit({ windowMs: 60 * 60 * 1000, max: 60 }),
   asyncHandler(async (req, res: Response) => {
     const { message } = req.body || {};
-    if (!message || typeof message !== "string" || !message.trim()) {
-      return fail(res, 400, "Please describe your symptoms in the message field.");
+    if (!message || typeof message !== "string" || !message.trim() || message.length > 2000) {
+      return fail(res, 400, "Please describe your symptoms (max 2000 characters).");
     }
     const lang = detectLang(message.trim());
     let result: TriageResult | null = null;

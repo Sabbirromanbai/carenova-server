@@ -4,7 +4,7 @@ import { Appointment } from "../models/Appointment";
 import { Review } from "../models/Review";
 import { AuthRequest, requireAuth } from "../middleware/auth";
 import { asyncHandler, fail } from "../utils/helpers";
-import { findDoctorByUser } from "../utils/doctorShape";
+import { findDoctorByUser, isVerifiedDoctor } from "../utils/doctorShape";
 
 const router = Router();
 
@@ -21,6 +21,8 @@ router.get(
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const doctor = await findDoctorByUser(req.user!._id.toString());
     if (!doctor) return fail(res, 404, "Doctor profile not found for this account.");
+    if (!isVerifiedDoctor(doctor))
+      return fail(res, 403, "Your doctor profile is not verified/active yet.");
     const doctorId = new mongoose.Types.ObjectId(doctor._id.toString());
 
     // 1) Headline totals: revenue counts Paid appointments only.

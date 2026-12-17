@@ -3,8 +3,8 @@ import { Appointment, publicAppointment } from "../models/Appointment";
 import { Doctor, PUBLIC_DOCTOR_FILTER } from "../models/Doctor";
 import { Slot } from "../models/Slot";
 import { AuthRequest, requireAuth } from "../middleware/auth";
-import { asyncHandler, fail, makeBookingRef, todayStr } from "../utils/helpers";
-import { findDoctorByUser } from "../utils/doctorShape";
+import { asyncHandler, fail, isObjectIdString, makeBookingRef, todayStr } from "../utils/helpers";
+import { findDoctorByUser, isVerifiedDoctor } from "../utils/doctorShape";
 
 const router = Router();
 
@@ -21,8 +21,9 @@ router.post(
   requireAuth("patient"),
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const { doctorId, slotId, symptoms, history } = req.body || {};
-    if (!doctorId || !slotId) return fail(res, 400, "doctorId and slotId are required.");
-    if (!symptoms || !String(symptoms).trim()) {
+    if (!isObjectIdString(doctorId) || !isObjectIdString(slotId))
+      return fail(res, 400, "Valid doctorId and slotId are required.");
+    if (typeof symptoms !== "string" || !symptoms.trim() || symptoms.length > 2000) {
       return fail(res, 400, "Please briefly describe your symptoms for the doctor.");
     }
 
@@ -59,6 +60,7 @@ router.post(
       status: { $in: ["Pending", "Confirmed", "In-Progress"] },
     });
     if (clash) {
+      await Slot.updateOne({ _id: slot._id }, { $set: { status: "available" } });
       return fail(
         res,
         409,
@@ -69,7 +71,9 @@ router.post(
     let bookingRef = makeBookingRef();
     while (await Appointment.exists({ bookingRef })) bookingRef = makeBookingRef();
 
-    const appointment = await Appointment.create({
+    let appointment;
+    try {
+      appointment = await Appointment.create({
       bookingRef,
       patientId: req.user!._id,
       patientName: req.user!.name,
@@ -84,9 +88,14 @@ router.post(
       fee: slot.fee,
       status: "Pending",
       paymentStatus: "Unpaid",
-      symptoms: String(symptoms).trim(),
-      history: history || "",
-    });
+      symptoms: symptoms.trim(),
+      history: typeof history === "string" ? history.slice(0, 2000) : "",
+      });
+    } catch (err) {
+      // Release the claimed slot if appointment creation fails.
+      await Slot.updateOne({ _id: slot._id }, { $set: { status: "available" } });
+      throw err;
+    }
     return res.status(201).json({ appointment: publicAppointment(appointment) });
   })
 );
@@ -146,6 +155,8 @@ router.get(
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const doctor = await findDoctorByUser(req.user!._id.toString());
     if (!doctor) return fail(res, 404, "Doctor profile not found for this account.");
+    if (!isVerifiedDoctor(doctor))
+      return fail(res, 403, "Your doctor profile is not verified/active yet.");
     const appointments = await Appointment.find({ doctorId: doctor._id }).sort({
       date: 1,
       startTime: 1,
@@ -166,11 +177,31 @@ router.patch(
     }
     const doctor = await findDoctorByUser(req.user!._id.toString());
     if (!doctor) return fail(res, 404, "Doctor profile not found for this account.");
+    if (!isVerifiedDoctor(doctor))
+      return fail(res, 403, "Your doctor profile is not verified/active yet.");
+    if (!isObjectIdString(req.params.id)) return fail(res, 400, "Invalid appointment id.");
     const appointment = await Appointment.findOne({
       _id: req.params.id,
       doctorId: doctor._id,
     });
     if (!appointment) return fail(res, 404, "Appointment not found in your queue.");
+    const transitions: Record<string, string[]> = {
+      Pending: ["Confirmed", "Cancelled"],
+      Confirmed: ["In-Progress", "Cancelled"],
+      "In-Progress": ["Completed", "Cancelled"],
+      Completed: [],
+      Cancelled: [],
+    };
+    if (!transitions[appointment.status]?.includes(status)) {
+      return fail(
+        res,
+        409,
+        `Cannot move appointment from ${appointment.status} to ${status}.`
+      );
+    }
+    if (status === "Confirmed" && appointment.paymentStatus !== "Paid") {
+      return fail(res, 409, "Only a paid appointment can be confirmed.");
+    }
     appointment.status = status;
     await appointment.save();
     if (status === "Cancelled") {
@@ -186,16 +217,33 @@ router.post(
   requireAuth("operator"),
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const { diagnosis, medicines, notes } = req.body || {};
+    if (
+      [diagnosis, medicines, notes].some(
+        (v) => v !== undefined && (typeof v !== "string" || v.length > 3000)
+      )
+    ) {
+      return fail(res, 400, "Prescription fields must be text (max 3000 characters).");
+    }
     if (!diagnosis && !medicines) {
       return fail(res, 400, "Diagnosis or medicines are required for a prescription.");
     }
     const doctor = await findDoctorByUser(req.user!._id.toString());
     if (!doctor) return fail(res, 404, "Doctor profile not found for this account.");
+    if (!isVerifiedDoctor(doctor))
+      return fail(res, 403, "Your doctor profile is not verified/active yet.");
+    if (!isObjectIdString(req.params.id)) return fail(res, 400, "Invalid appointment id.");
     const appointment = await Appointment.findOne({
       _id: req.params.id,
       doctorId: doctor._id,
     });
     if (!appointment) return fail(res, 404, "Appointment not found in your queue.");
+    if (!["In-Progress", "Completed"].includes(appointment.status)) {
+      return fail(
+        res,
+        409,
+        "Prescription can be written during or after the consultation (In-Progress/Completed)."
+      );
+    }
     appointment.prescription = {
       diagnosis: diagnosis || "",
       medicines: medicines || "",
@@ -203,6 +251,30 @@ router.post(
       createdAt: new Date(),
     } as any;
     await appointment.save();
+    return res.json({ appointment: publicAppointment(appointment) });
+  })
+);
+
+/** PATCH /api/appointments/:id/attendance { attendance } (operator) */
+router.patch(
+  "/:id/attendance",
+  requireAuth("operator"),
+  asyncHandler(async (req: AuthRequest, res: Response) => {
+    const { attendance } = req.body || {};
+    if (!["Present", "Absent", ""].includes(attendance)) {
+      return fail(res, 400, "Attendance must be Present or Absent.");
+    }
+    const doctor = await findDoctorByUser(req.user!._id.toString());
+    if (!doctor) return fail(res, 404, "Doctor profile not found for this account.");
+    if (!isVerifiedDoctor(doctor))
+      return fail(res, 403, "Your doctor profile is not verified/active yet.");
+    if (!isObjectIdString(req.params.id)) return fail(res, 400, "Invalid appointment id.");
+    const appointment = await Appointment.findOneAndUpdate(
+      { _id: req.params.id, doctorId: doctor._id },
+      { $set: { attendance } },
+      { new: true }
+    );
+    if (!appointment) return fail(res, 404, "Appointment not found in your queue.");
     return res.json({ appointment: publicAppointment(appointment) });
   })
 );

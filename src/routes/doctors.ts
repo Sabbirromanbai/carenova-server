@@ -2,7 +2,7 @@ import { Router, Response } from "express";
 import { Doctor, PUBLIC_DOCTOR_FILTER } from "../models/Doctor";
 import { Department } from "../models/Department";
 import { Slot, publicSlot } from "../models/Slot";
-import { asyncHandler, fail, todayStr } from "../utils/helpers";
+import { asyncHandler, fail, isObjectIdString, strParam, todayStr } from "../utils/helpers";
 import { shapeDoctor, shapeDoctors } from "../utils/doctorShape";
 
 const router = Router();
@@ -21,10 +21,13 @@ function escapeRegex(s: string): string {
 router.get(
   "/doctors",
   asyncHandler(async (req, res: Response) => {
-    const { search, department, city, minFee, maxFee, sort } = req.query as Record<
-      string,
-      string | undefined
-    >;
+    const search = strParam(req.query.search);
+    const department = strParam(req.query.department, 80);
+    const city = strParam(req.query.city, 80);
+    const minFee = strParam(req.query.minFee, 20);
+    const maxFee = strParam(req.query.maxFee, 20);
+    const sort = strParam(req.query.sort, 30);
+    const mode = strParam(req.query.mode, 20);
     const page = Math.max(1, Number(req.query.page) || 1);
     const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 9));
 
@@ -57,6 +60,14 @@ router.get(
       experience: { experience: -1 },
     };
     const sortBy = sortMap[sort || "rating"] || sortMap.rating;
+    if (mode === "Online" || mode === "In-Person") {
+      const ids = await Slot.distinct("doctorId", {
+        mode,
+        status: "available",
+        date: { $gte: todayStr() },
+      });
+      filter._id = { $in: ids };
+    }
 
     const total = await Doctor.countDocuments(filter);
     const doctors = await Doctor.find(filter)
@@ -77,6 +88,7 @@ router.get(
 router.get(
   "/doctors/:id",
   asyncHandler(async (req, res: Response) => {
+    if (!isObjectIdString(req.params.id)) return fail(res, 404, "Doctor not found.");
     const doctor = await Doctor.findOne({ _id: req.params.id, ...PUBLIC_DOCTOR_FILTER });
     if (!doctor) return fail(res, 404, "Doctor not found.");
     return res.json({ doctor: await shapeDoctor(doctor) });
@@ -87,6 +99,7 @@ router.get(
 router.get(
   "/doctors/:id/slots",
   asyncHandler(async (req, res: Response) => {
+    if (!isObjectIdString(req.params.id)) return fail(res, 404, "Doctor not found.");
     const doctor = await Doctor.findOne({ _id: req.params.id, ...PUBLIC_DOCTOR_FILTER });
     if (!doctor) return fail(res, 404, "Doctor not found.");
     const slots = await Slot.find({ doctorId: doctor._id, date: { $gte: todayStr() } }).sort({

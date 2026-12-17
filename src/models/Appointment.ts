@@ -33,6 +33,7 @@ export interface IAppointment extends Document {
   symptoms: string;
   history: string;
   prescription?: IPrescription;
+  attendance?: "Present" | "Absent" | "";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -71,8 +72,14 @@ const appointmentSchema = new Schema<IAppointment>(
     symptoms: { type: String, default: "" },
     history: { type: String, default: "" },
     prescription: { type: prescriptionSchema, default: undefined },
+    attendance: { type: String, enum: ["Present", "Absent", ""], default: "" },
   },
   { timestamps: true }
+);
+
+appointmentSchema.index(
+  { slotId: 1 },
+  { unique: true, partialFilterExpression: { status: { $in: ["Pending", "Confirmed", "In-Progress", "Completed"] } } }
 );
 
 export const Appointment = mongoose.model<IAppointment>("Appointment", appointmentSchema);
@@ -95,6 +102,7 @@ export function publicAppointment(a: IAppointment) {
     status: a.status,
     paymentStatus: a.paymentStatus,
     symptoms: a.symptoms || "",
+    attendance: a.attendance || "",
     history: a.history || "",
     ...(a.prescription
       ? {

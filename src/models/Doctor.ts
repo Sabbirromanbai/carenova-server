@@ -18,13 +18,14 @@ export interface IDoctor extends Document {
   verified: boolean;
   status: DoctorStatus;
   bio: string;
+  licenseDocUrl: string;
   createdAt: Date;
   updatedAt: Date;
 }
 
 const doctorSchema = new Schema<IDoctor>(
   {
-    userId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true, unique: true, index: true },
     name: { type: String, required: true, trim: true },
     department: { type: String, required: true, index: true },
     specialty: { type: String, default: "" },
@@ -44,6 +45,7 @@ const doctorSchema = new Schema<IDoctor>(
       index: true,
     },
     bio: { type: String, default: "" },
+    licenseDocUrl: { type: String, default: "" },
   },
   { timestamps: true }
 );

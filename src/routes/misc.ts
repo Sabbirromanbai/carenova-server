@@ -4,7 +4,9 @@ import { Wishlist } from "../models/Wishlist";
 import { SupportTicket } from "../models/SupportTicket";
 import { Review } from "../models/Review";
 import { AuthRequest, requireAuth } from "../middleware/auth";
-import { asyncHandler, fail, isValidEmail } from "../utils/helpers";
+import { Appointment } from "../models/Appointment";
+import { rateLimit } from "../middleware/rateLimit";
+import { asyncHandler, fail, isObjectIdString, isValidEmail } from "../utils/helpers";
 import { shapeDoctors } from "../utils/doctorShape";
 
 const router = Router();
@@ -17,7 +19,10 @@ router.get(
   requireAuth("patient"),
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const items = await Wishlist.find({ patientId: req.user!._id }).sort({ createdAt: -1 });
-    const doctors = await Doctor.find({ _id: { $in: items.map((i) => i.doctorId) } });
+    const doctors = await Doctor.find({
+      _id: { $in: items.map((i) => i.doctorId) },
+      ...PUBLIC_DOCTOR_FILTER,
+    });
     const order = new Map(items.map((i, idx) => [i.doctorId.toString(), idx]));
     doctors.sort(
       (a, b) => (order.get(a._id.toString()) ?? 0) - (order.get(b._id.toString()) ?? 0)
@@ -60,12 +65,16 @@ router.delete(
 /** POST /api/support { name, email, subject, message } -> 201 ticket */
 router.post(
   "/support",
+  rateLimit({ windowMs: 60 * 60 * 1000, max: 10, message: "Too many support messages. Please try again later." }),
   asyncHandler(async (req, res: Response) => {
     const { name, email, subject, message } = req.body || {};
     if (!name || !String(name).trim()) return fail(res, 400, "Name is required.");
     if (!isValidEmail(email)) return fail(res, 400, "A valid email is required.");
     if (!subject || !String(subject).trim()) return fail(res, 400, "Subject is required.");
-    if (!message || !String(message).trim()) return fail(res, 400, "Message is required.");
+    if (!message || typeof message !== "string" || !message.trim() || message.length > 3000)
+      return fail(res, 400, "Message is required (max 3000 characters).");
+    if (String(name).length > 100 || String(subject).length > 200)
+      return fail(res, 400, "Name or subject is too long.");
     const ticket = await SupportTicket.create({
       name: String(name).trim(),
       email,
@@ -94,16 +103,30 @@ router.post(
   requireAuth("patient"),
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const { doctorId, rating, comment } = req.body || {};
-    if (!doctorId) return fail(res, 400, "doctorId is required.");
+    if (!isObjectIdString(doctorId)) return fail(res, 400, "A valid doctorId is required.");
     const value = Number(rating);
     if (Number.isNaN(value) || !Number.isInteger(value) || value < 1 || value > 5) {
       return fail(res, 400, "Rating must be a whole number between 1 and 5.");
     }
-    if (!comment || !String(comment).trim()) {
-      return fail(res, 400, "Please write a short review first.");
+    if (!comment || typeof comment !== "string" || !comment.trim() || comment.length > 1000) {
+      return fail(res, 400, "Please write a short review first (max 1000 characters).");
     }
-    const doctor = await Doctor.findById(doctorId);
+    const doctor = await Doctor.findOne({ _id: doctorId, ...PUBLIC_DOCTOR_FILTER });
     if (!doctor) return fail(res, 404, "Doctor not found.");
+    const completed = await Appointment.exists({
+      patientId: req.user!._id,
+      doctorId: doctor._id,
+      status: "Completed",
+    });
+    if (!completed) {
+      return fail(
+        res,
+        403,
+        "You can review a specialist after a completed consultation with them."
+      );
+    }
+    const already = await Review.exists({ patientId: req.user!._id, doctorId: doctor._id });
+    if (already) return fail(res, 409, "You have already reviewed this specialist.");
 
     const review = await Review.create({
       doctorId: doctor._id,

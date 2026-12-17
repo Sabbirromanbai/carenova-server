@@ -26,6 +26,8 @@ const slotSchema = new Schema<ISlot>(
   { timestamps: true }
 );
 
+slotSchema.index({ doctorId: 1, date: 1, startTime: 1 }, { unique: true });
+
 export const Slot = mongoose.model<ISlot>("Slot", slotSchema);
 
 export function publicSlot(s: ISlot) {

@@ -2,17 +2,25 @@ import { Router, Response } from "express";
 import { Slot, publicSlot } from "../models/Slot";
 import { AuthRequest, requireAuth } from "../middleware/auth";
 import { asyncHandler, fail, timeToMinutes, todayStr } from "../utils/helpers";
-import { findDoctorByUser } from "../utils/doctorShape";
+import { findDoctorByUser, isVerifiedDoctor } from "../utils/doctorShape";
 
 const router = Router();
 
 // All slot management is operator-only; doctor identity comes from the token.
 router.use(requireAuth("operator"));
 
-async function myDoctor(req: AuthRequest, res: Response) {
+async function myDoctor(req: AuthRequest, res: Response, requireVerified = false) {
   const doctor = await findDoctorByUser(req.user!._id.toString());
   if (!doctor) {
     fail(res, 404, "Doctor profile not found for this account.");
+    return null;
+  }
+  if (requireVerified && !isVerifiedDoctor(doctor)) {
+    fail(
+      res,
+      403,
+      "Your doctor profile must be verified and approved before managing slots."
+    );
     return null;
   }
   return doctor;
@@ -66,7 +74,7 @@ async function hasCollision(
 router.post(
   "/",
   asyncHandler(async (req: AuthRequest, res: Response) => {
-    const doctor = await myDoctor(req, res);
+    const doctor = await myDoctor(req, res, true);
     if (!doctor) return;
     const error = validateSlotInput(req.body);
     if (error) return fail(res, 400, error);
@@ -107,7 +115,7 @@ router.get(
 router.patch(
   "/:id",
   asyncHandler(async (req: AuthRequest, res: Response) => {
-    const doctor = await myDoctor(req, res);
+    const doctor = await myDoctor(req, res, true);
     if (!doctor) return;
     const slot = await Slot.findOne({ _id: req.params.id, doctorId: doctor._id });
     if (!slot) return fail(res, 404, "Slot not found.");
@@ -148,7 +156,7 @@ router.patch(
 router.delete(
   "/:id",
   asyncHandler(async (req: AuthRequest, res: Response) => {
-    const doctor = await myDoctor(req, res);
+    const doctor = await myDoctor(req, res, true);
     if (!doctor) return;
     const slot = await Slot.findOne({ _id: req.params.id, doctorId: doctor._id });
     if (!slot) return fail(res, 404, "Slot not found.");
