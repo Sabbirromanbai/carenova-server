@@ -8,6 +8,7 @@ import { User, publicUser } from "../models/User";
 import { Doctor } from "../models/Doctor";
 import { Department } from "../models/Department";
 import { AuthRequest, requireAuth, signToken } from "../middleware/auth";
+import { rateLimit } from "../middleware/rateLimit";
 import { asyncHandler, fail, isValidEmail, validatePassword } from "../utils/helpers";
 
 const router = Router();
@@ -21,6 +22,7 @@ const router = Router();
  */
 router.post(
   "/register",
+  rateLimit({ windowMs: 15 * 60 * 1000, max: 20, keyByEmail: true }),
   asyncHandler(async (req, res: Response) => {
     const { name, email, password, role, image, phone, bio, doctor } = req.body || {};
 
@@ -74,6 +76,7 @@ router.post(
         verified: false,
         status: "pending",
         bio: bio || "",
+        licenseDocUrl: doctor.licenseDocUrl || "",
       });
     }
 
@@ -84,13 +87,23 @@ router.post(
 /** POST /api/auth/login { email, password } -> { token, user } */
 router.post(
   "/login",
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 15,
+    keyByEmail: true,
+    message: "Too many login attempts. Please wait 15 minutes and try again.",
+  }),
   asyncHandler(async (req, res: Response) => {
     const { email, password } = req.body || {};
     if (!isValidEmail(email) || typeof password !== "string" || !password) {
       return fail(res, 400, "Email and password are required.");
     }
     const user = await User.findOne({ email: email.toLowerCase() });
-    if (!user) return fail(res, 401, "Invalid email or password.");
+    if (!user) {
+      // Dummy compare keeps timing similar to the wrong-password path.
+      await bcrypt.compare(password, "$2a$10$invalidinvalidinvalidinvalidinvalidinvalidinvalidinv");
+      return fail(res, 401, "Invalid email or password.");
+    }
     const ok = await bcrypt.compare(password, user.password);
     if (!ok) return fail(res, 401, "Invalid email or password.");
     if (user.status === "suspended") {
@@ -130,6 +143,7 @@ interface DoctorInput {
   clinic?: string;
   city?: string;
   experience?: number | string;
+  licenseDocUrl?: string;
 }
 
 /** BD mobile (01XXXXXXXXX, optional +880) or international +number. */
@@ -206,6 +220,7 @@ async function createGoogleAccount(
       verified: false,
       status: "pending",
       bio: "",
+      licenseDocUrl: doctor.licenseDocUrl || "",
     });
   }
   return user;
@@ -294,8 +309,6 @@ router.post(
     if (role !== "patient" && role !== "operator") {
       return fail(res, 400, "Role must be 'patient' or 'operator'.");
     }
-    const docError = await doctorInputError(role, doctor);
-    if (docError) return fail(res, 400, docError);
 
     const profile: GoogleProfile = {
       sub: payload.sub,
@@ -305,9 +318,13 @@ router.post(
     };
 
     // Double-submit / account created meanwhile: log in as the existing
-    // account instead of erroring or changing its role.
+    // account instead of erroring or changing its role. Checked before
+    // doctor-input validation so a retry never blocks the login.
     const existing = await User.findOne({ $or: [{ googleId: profile.sub }, { email: profile.email }] });
     if (existing) return loginExistingGoogleUser(res, existing, profile);
+
+    const docError = await doctorInputError(role, doctor);
+    if (docError) return fail(res, 400, docError);
 
     const user = await createGoogleAccount(profile, role, doctor, typeof image === "string" ? image : "");
     return res.status(201).json({ token: signToken(user), user: publicUser(user) });

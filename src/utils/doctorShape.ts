@@ -33,3 +33,8 @@ export async function shapeDoctor(doctor: IDoctor) {
 export async function findDoctorByUser(userId: string) {
   return Doctor.findOne({ userId });
 }
+
+/** True only for verified + approved/active doctors (operator actions gate). */
+export function isVerifiedDoctor(d: IDoctor | null): boolean {
+  return Boolean(d && d.verified && (d.status === "approved" || d.status === "active"));
+}

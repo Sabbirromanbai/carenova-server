@@ -28,7 +28,7 @@ const userSchema = new Schema<IUser>(
     phone: { type: String, default: "" },
     bio: { type: String, default: "" },
     status: { type: String, enum: ["active", "suspended"], default: "active" },
-    googleId: { type: String, default: "", index: true },
+    googleId: { type: String, default: undefined, unique: true, sparse: true, index: true },
     authProvider: { type: String, enum: ["email", "google"], default: "email" },
   },
   { timestamps: true }
@@ -46,5 +46,6 @@ export function publicUser(u: IUser) {
     phone: u.phone || "",
     bio: u.bio || "",
     status: u.status,
+    createdAt: u.createdAt,
   };
 }

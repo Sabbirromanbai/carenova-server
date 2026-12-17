@@ -14,6 +14,7 @@ import { config } from "../src/config";
 import { connectDb, disconnectDb } from "../src/db";
 import { User } from "../src/models/User";
 import { Doctor } from "../src/models/Doctor";
+import { Department } from "../src/models/Department";
 import { setGoogleVerifierForTests, GoogleProfile } from "../src/utils/googleAuth";
 
 const PROFILES: Record<string, GoogleProfile> = {
@@ -41,6 +42,7 @@ async function main() {
 
   await connectDb();
   const pw = await bcrypt.hash("Demo1234", 10);
+  await Department.create({ name: "Cardiology", description: "Heart care" });
   await User.create([
     { name: "Demo Doctor", email: "doctor@demo.carenova", password: pw, role: "operator", status: "active" },
     { name: "Demo Admin", email: "admin@demo.carenova", password: pw, role: "admin", status: "active" },

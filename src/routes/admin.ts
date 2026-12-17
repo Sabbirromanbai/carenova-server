@@ -5,7 +5,7 @@ import { Department } from "../models/Department";
 import { Appointment, publicAppointment } from "../models/Appointment";
 import { Transaction, publicTransaction } from "../models/Transaction";
 import { AuthRequest, requireAuth } from "../middleware/auth";
-import { asyncHandler, fail } from "../utils/helpers";
+import { asyncHandler, fail, isObjectIdString, strParam } from "../utils/helpers";
 
 const router = Router();
 
@@ -73,9 +73,11 @@ router.get(
   asyncHandler(async (req, res: Response) => {
     const { page, limit, skip } = paging(req);
     const filter: Record<string, unknown> = {};
-    if (req.query.role) filter.role = req.query.role;
-    if (req.query.search) {
-      const rx = new RegExp(String(req.query.search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    const roleQ = strParam(req.query.role, 20);
+    if (roleQ && ["admin", "operator", "patient"].includes(roleQ)) filter.role = roleQ;
+    const searchQ = strParam(req.query.search);
+    if (searchQ) {
+      const rx = new RegExp(searchQ.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
       filter.$or = [{ name: rx }, { email: rx }];
     }
     const total = await User.countDocuments(filter);
@@ -100,6 +102,7 @@ router.patch(
     if (req.user && req.user._id.toString() === req.params.id) {
       return fail(res, 403, "You cannot change your own role or suspend your own account.");
     }
+    if (!isObjectIdString(req.params.id)) return fail(res, 404, "User not found.");
     const user = await User.findById(req.params.id);
     if (!user) return fail(res, 404, "User not found.");
     if (role !== undefined) {
@@ -115,6 +118,28 @@ router.patch(
       user.status = status;
     }
     await user.save();
+    // Keep Doctor profile in sync with account role/status.
+    const profile = await Doctor.findOne({ userId: user._id });
+    if (profile) {
+      if (user.status === "suspended" || user.role !== "operator") {
+        profile.status = "suspended";
+        profile.verified = false;
+        await profile.save();
+      } else if (status === "active" && profile.status === "suspended") {
+        profile.status = "pending"; // admin re-verifies via Doctor Verification
+        await profile.save();
+      }
+    } else if (user.role === "operator") {
+      await Doctor.create({
+        userId: user._id,
+        name: user.name.startsWith("Dr.") ? user.name : `Dr. ${user.name}`,
+        department: "General Medicine",
+        fee: 0,
+        image: user.image || "",
+        verified: false,
+        status: "pending",
+      });
+    }
     return res.json({ user: publicUser(user) });
   })
 );
@@ -123,15 +148,19 @@ router.patch(
 router.get(
   "/doctors",
   asyncHandler(async (req, res: Response) => {
-    const status = String(req.query.status || "all");
+    const status = strParam(req.query.status, 20) || "all";
     const filter: Record<string, unknown> =
-      status === "all" ? {} : { status };
+      status === "all" ||
+      !["pending", "approved", "active", "rejected", "suspended"].includes(status)
+        ? {}
+        : { status };
     const doctors = await Doctor.find(filter).sort({ createdAt: -1 });
     return res.json({
       doctors: doctors.map((d) => ({
         ...publicDoctor(d, null),
         status: d.status,
         license: d.bmdc,
+        licenseDocUrl: d.licenseDocUrl || "",
         createdAt: d.createdAt,
       })),
     });
@@ -146,6 +175,7 @@ router.patch(
     if (typeof verified !== "boolean" && status === undefined) {
       return fail(res, 400, "Nothing to update — send verified or a status.");
     }
+    if (!isObjectIdString(req.params.id)) return fail(res, 404, "Doctor not found.");
     const doctor = await Doctor.findById(req.params.id);
     if (!doctor) return fail(res, 404, "Doctor not found.");
     if (typeof verified === "boolean") doctor.verified = verified;
@@ -196,13 +226,23 @@ router.post(
 router.patch(
   "/departments/:id",
   asyncHandler(async (req, res: Response) => {
+    if (!isObjectIdString(req.params.id)) return fail(res, 404, "Department not found.");
     const department = await Department.findById(req.params.id);
     if (!department) return fail(res, 404, "Department not found.");
     const { name, description, icon } = req.body || {};
+    const oldName = department.name;
     if (typeof name === "string" && name.trim()) department.name = name.trim();
     if (typeof description === "string") department.description = description;
     if (typeof icon === "string") department.icon = icon;
     await department.save();
+    if (department.name !== oldName) {
+      // Doctors/appointments store department as a string — cascade rename.
+      await Doctor.updateMany({ department: oldName }, { $set: { department: department.name } });
+      await Appointment.updateMany(
+        { department: oldName },
+        { $set: { department: department.name } }
+      );
+    }
     return res.json({
       department: {
         _id: department._id.toString(),
@@ -218,8 +258,17 @@ router.patch(
 router.delete(
   "/departments/:id",
   asyncHandler(async (req, res: Response) => {
+    if (!isObjectIdString(req.params.id)) return fail(res, 404, "Department not found.");
     const department = await Department.findById(req.params.id);
     if (!department) return fail(res, 404, "Department not found.");
+    const inUse = await Doctor.countDocuments({ department: department.name });
+    if (inUse > 0) {
+      return fail(
+        res,
+        409,
+        `${inUse} doctor(s) still belong to this department. Move them first.`
+      );
+    }
     await department.deleteOne();
     return res.json({ message: "Department deleted successfully." });
   })
@@ -232,8 +281,9 @@ router.get(
     const { page, limit, skip } = paging(req);
     const filter: Record<string, unknown> = {};
     if (req.query.status) filter.status = req.query.status;
-    if (req.query.search) {
-      const rx = new RegExp(String(req.query.search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    const searchQ = strParam(req.query.search);
+    if (searchQ) {
+      const rx = new RegExp(searchQ.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
       filter.$or = [{ patientName: rx }, { doctorName: rx }, { bookingRef: rx }, { department: rx }];
     }
     const total = await Appointment.countDocuments(filter);
@@ -253,7 +303,9 @@ router.get(
   asyncHandler(async (req, res: Response) => {
     const { page, limit, skip } = paging(req);
     const filter: Record<string, unknown> = {};
-    if (req.query.status) filter.status = req.query.status;
+    const statusQ = strParam(req.query.status, 30);
+    if (statusQ && ["Pending", "Paid", "Failed", "Cancelled"].includes(statusQ))
+      filter.status = statusQ;
     const total = await Transaction.countDocuments(filter);
     const transactions = await Transaction.find(filter)
       .sort({ createdAt: -1 })
