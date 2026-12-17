@@ -37,6 +37,11 @@ const transactionSchema = new Schema<ITransaction>(
   { timestamps: { createdAt: true, updatedAt: false } }
 );
 
+transactionSchema.index(
+  { appointmentId: 1 },
+  { unique: true, partialFilterExpression: { status: "Pending" } }
+);
+
 export const Transaction = mongoose.model<ITransaction>("Transaction", transactionSchema);
 
 export function publicTransaction(t: ITransaction) {

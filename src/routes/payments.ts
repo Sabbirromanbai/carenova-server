@@ -2,39 +2,76 @@ import { Router, Response, Request } from "express";
 import { Appointment } from "../models/Appointment";
 import { Transaction, publicTransaction } from "../models/Transaction";
 import { AuthRequest, requireAuth } from "../middleware/auth";
-import { asyncHandler, fail, makeTransactionId } from "../utils/helpers";
+import { asyncHandler, fail, isObjectIdString, makeTransactionId } from "../utils/helpers";
 import { config, sslcommerzEnabled } from "../config";
 
 const router = Router();
 
 function serverBase(req: Request): string {
-  return `${req.protocol}://${req.get("host")}`;
+  // Prefer configured public URL; Host header is attacker-controllable.
+  return config.serverUrl || `${req.protocol}://${req.get("host")}`;
 }
 
-/** Mark a transaction + its appointment as paid/confirmed. Idempotent. */
+/**
+ * Mark a transaction + its appointment as paid/confirmed.
+ * Atomic Pending->Paid claim: duplicate callbacks, replays and
+ * Failed/Cancelled transactions can never flip to Paid.
+ */
 async function markPaid(transactionId: string) {
-  const txn = await Transaction.findOne({ transactionId });
-  if (!txn) return null;
-  if (txn.status !== "Paid") {
-    txn.status = "Paid";
-    txn.paidAt = new Date();
-    await txn.save();
-    // Never resurrect a Cancelled/Completed appointment via a late callback.
-    await Appointment.updateOne(
-      { _id: txn.appointmentId, status: { $nin: ["Cancelled", "Completed"] } },
-      { $set: { paymentStatus: "Paid", status: "Confirmed" } }
-    );
-  }
+  const txn = await Transaction.findOneAndUpdate(
+    { transactionId, status: "Pending" },
+    { $set: { status: "Paid", paidAt: new Date() } },
+    { new: true }
+  );
+  if (!txn) return Transaction.findOne({ transactionId });
+  // Never resurrect a Cancelled/Completed appointment via a late callback.
+  await Appointment.updateOne(
+    { _id: txn.appointmentId, status: { $nin: ["Cancelled", "Completed"] } },
+    { $set: { paymentStatus: "Paid", status: "Confirmed" } }
+  );
   return txn;
 }
 
 async function markFailed(transactionId: string, status: "Failed" | "Cancelled") {
-  const txn = await Transaction.findOne({ transactionId });
-  if (txn && txn.status === "Pending") {
-    txn.status = status;
-    await txn.save();
+  return Transaction.findOneAndUpdate(
+    { transactionId, status: "Pending" },
+    { $set: { status } },
+    { new: true }
+  );
+}
+
+/**
+ * Verify an SSLCommerz callback with the gateway validation API.
+ * Returns true only when the gateway confirms VALID/VALIDATED for this
+ * exact transaction, amount and currency. Never trust posted fields alone.
+ */
+async function verifySslCallback(body: any, expected: { transactionId: string; amount: number }) {
+  const valId = typeof body?.val_id === "string" ? body.val_id : "";
+  if (!valId) return false;
+  const host = config.sslcommerz.isLive
+    ? "https://securepay.sslcommerz.com"
+    : "https://sandbox.sslcommerz.com";
+  const qs = new URLSearchParams({
+    val_id: valId,
+    store_id: config.sslcommerz.storeId,
+    store_passwd: config.sslcommerz.storePassword,
+    format: "json",
+  });
+  try {
+    const resp = await fetch(`${host}/validator/api/validationserverAPI.php?${qs}`, {
+      signal: AbortSignal.timeout(15000),
+    });
+    const data: any = await resp.json();
+    const status = String(data?.status || "").toUpperCase();
+    return (
+      (status === "VALID" || status === "VALIDATED") &&
+      String(data?.tran_id || "") === expected.transactionId &&
+      Math.abs(Number(data?.amount) - expected.amount) < 0.01 &&
+      String(data?.currency || "BDT").toUpperCase() === "BDT"
+    );
+  } catch {
+    return false;
   }
-  return txn;
 }
 
 /**
@@ -47,7 +84,8 @@ router.post(
   requireAuth("patient"),
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const { appointmentId } = req.body || {};
-    if (!appointmentId) return fail(res, 400, "appointmentId is required.");
+    if (!isObjectIdString(appointmentId))
+      return fail(res, 400, "A valid appointmentId is required.");
     const appointment = await Appointment.findOne({
       _id: appointmentId,
       patientId: req.user!._id,
@@ -63,8 +101,26 @@ router.post(
       return fail(res, 409, "This consultation is already completed.");
     }
 
-    const transactionId = makeTransactionId();
     const amount = appointment.fee;
+    // Reuse an existing Pending transaction so retries/double-tabs cannot
+    // create two payable transactions for one appointment.
+    const existing = await Transaction.findOne({
+      appointmentId: appointment._id,
+      status: "Pending",
+    }).sort({ createdAt: -1 });
+    if (existing && existing.gateway === "Mock" && !sslcommerzEnabled) {
+      return res.json({
+        gatewayUrl: `${config.clientUrl}/payment/mock?transactionId=${existing.transactionId}`,
+        transactionId: existing.transactionId,
+        mode: "mock",
+        amount,
+      });
+    }
+    if (existing) {
+      // Stale pending attempt (e.g. gateway mode changed): close it first.
+      await markFailed(existing.transactionId, "Cancelled");
+    }
+    const transactionId = makeTransactionId();
 
     if (sslcommerzEnabled) {
       const base = serverBase(req);
@@ -92,24 +148,8 @@ router.post(
         cus_country: "Bangladesh",
         cus_phone: req.user!.phone || "01700000000",
       });
-      let data: any;
-      try {
-        const resp = await fetch(`${gatewayHost}/gwprocess/v4/api.php`, {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: form.toString(),
-        });
-        data = await resp.json();
-      } catch {
-        return fail(res, 502, "Could not reach the SSLCommerz gateway. Please try again.");
-      }
-      if (!data?.GatewayPageURL) {
-        return fail(
-          res,
-          502,
-          `SSLCommerz session failed: ${data?.failedreason || "unknown gateway error"}`
-        );
-      }
+      // Record the Pending transaction BEFORE contacting the gateway so a
+      // payable session can never exist without a matching DB record.
       await Transaction.create({
         transactionId,
         appointmentId: appointment._id,
@@ -119,6 +159,27 @@ router.post(
         status: "Pending",
         gateway: "SSLCommerz",
       });
+      let data: any;
+      try {
+        const resp = await fetch(`${gatewayHost}/gwprocess/v4/api.php`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: form.toString(),
+          signal: AbortSignal.timeout(15000),
+        });
+        data = await resp.json();
+      } catch {
+        await markFailed(transactionId, "Failed");
+        return fail(res, 502, "Could not reach the SSLCommerz gateway. Please try again.");
+      }
+      if (!data?.GatewayPageURL) {
+        await markFailed(transactionId, "Failed");
+        return fail(
+          res,
+          502,
+          `SSLCommerz session failed: ${data?.failedreason || "unknown gateway error"}`
+        );
+      }
       return res.json({
         gatewayUrl: data.GatewayPageURL,
         transactionId,
@@ -213,7 +274,8 @@ router.post(
   requireAuth("patient"),
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const { transactionId } = req.body || {};
-    if (!transactionId) return fail(res, 400, "transactionId is required.");
+    if (typeof transactionId !== "string" || !transactionId)
+      return fail(res, 400, "transactionId is required.");
     const details = validateMockDetails(req.body);
     if (typeof details === "string") return fail(res, 400, details);
     const txn = await Transaction.findOne({ transactionId, patientId: req.user!._id });
@@ -226,6 +288,10 @@ router.post(
           ? "This payment has already been completed."
           : `This payment was ${txn.status.toLowerCase()} and cannot be completed. Please start a new payment.`
       );
+    }
+    const appt = await Appointment.findById(txn.appointmentId);
+    if (!appt || appt.paymentStatus === "Paid" || appt.status === "Cancelled") {
+      return fail(res, 409, "This appointment can no longer be paid for.");
     }
     txn.method = details.method;
     txn.maskedAccount = details.maskedAccount;
@@ -243,6 +309,25 @@ router.post(
           }
         : null,
     });
+  })
+);
+
+/**
+ * POST /api/payments/mock/cancel { transactionId } (patient, own txn)
+ * Marks the pending mock transaction Cancelled so it cannot be paid later.
+ */
+router.post(
+  "/mock/cancel",
+  requireAuth("patient"),
+  asyncHandler(async (req: AuthRequest, res: Response) => {
+    const { transactionId } = req.body || {};
+    if (typeof transactionId !== "string" || !transactionId)
+      return fail(res, 400, "transactionId is required.");
+    const txn = await Transaction.findOne({ transactionId, patientId: req.user!._id });
+    if (!txn) return fail(res, 404, "Transaction not found.");
+    if (txn.status === "Pending") await markFailed(transactionId, "Cancelled");
+    const updated = await Transaction.findOne({ transactionId });
+    return res.json({ transaction: publicTransaction(updated!) });
   })
 );
 
@@ -270,12 +355,26 @@ function callbackHandler(kind: "success" | "fail" | "cancel") {
       (req.body?.transactionId as string) ||
       (req.query?.transactionId as string) ||
       "";
-    if (transactionId) {
-      if (kind === "success") await markPaid(transactionId);
-      else await markFailed(transactionId, kind === "fail" ? "Failed" : "Cancelled");
+    let outcome: string = kind;
+    if (transactionId && typeof transactionId === "string") {
+      if (kind === "success") {
+        // Only a gateway-validated callback may mark Paid.
+        const txn = await Transaction.findOne({ transactionId });
+        const verified =
+          txn && req.method === "POST"
+            ? await verifySslCallback(req.body, {
+                transactionId,
+                amount: txn.amount,
+              })
+            : false;
+        if (verified) await markPaid(transactionId);
+        else outcome = "fail";
+      } else {
+        await markFailed(transactionId, kind === "fail" ? "Failed" : "Cancelled");
+      }
     }
     return res.redirect(
-      `${config.clientUrl}/payment/${kind}?transactionId=${encodeURIComponent(transactionId)}`
+      `${config.clientUrl}/payment/${outcome}?transactionId=${encodeURIComponent(String(transactionId || ""))}`
     );
   });
 }
@@ -293,8 +392,16 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const transactionId = (req.body?.tran_id as string) || "";
     const status = String(req.body?.status || "").toUpperCase();
-    if (sslcommerzEnabled && transactionId) {
-      if (status === "VALID" || status === "VALIDATED") await markPaid(transactionId);
+    if (sslcommerzEnabled && transactionId && typeof transactionId === "string") {
+      if (status === "VALID" || status === "VALIDATED") {
+        const txn = await Transaction.findOne({ transactionId });
+        if (
+          txn &&
+          (await verifySslCallback(req.body, { transactionId, amount: txn.amount }))
+        ) {
+          await markPaid(transactionId);
+        }
+      }
       else if (status === "FAILED") await markFailed(transactionId, "Failed");
       else if (status === "CANCELLED") await markFailed(transactionId, "Cancelled");
     }
