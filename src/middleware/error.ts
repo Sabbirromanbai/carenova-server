@@ -18,5 +18,8 @@ export function errorHandler(err: any, req: Request, res: Response, next: NextFu
     return res.status(400).json({ message: "Invalid id format." });
   }
   const status = typeof err?.status === "number" ? err.status : 500;
-  res.status(status).json({ message: err?.message || "Internal server error." });
+  // Never leak internal error details on 5xx.
+  res.status(status).json({
+    message: status >= 500 ? "Internal server error." : err?.message || "Request failed.",
+  });
 }

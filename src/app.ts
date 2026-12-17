@@ -1,4 +1,5 @@
 import express from "express";
+import mongoose from "mongoose";
 import cors from "cors";
 import { config } from "./config";
 import { getDbMode } from "./db";
@@ -15,6 +16,17 @@ import uploadRoutes from "./routes/upload";
 import miscRoutes from "./routes/misc";
 
 const app = express();
+app.disable("x-powered-by");
+app.set("trust proxy", 1); // Render/Vercel proxy: correct req.ip + protocol
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  if (config.isProduction) {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+  next();
+});
 
 // CORS: configured client + local dev ports, credentials enabled.
 const allowedOrigins = new Set([
@@ -28,8 +40,9 @@ app.use(
   cors({
     origin(origin, callback) {
       if (!origin || allowedOrigins.has(origin)) return callback(null, true);
-      // Allow any Vercel preview of the client during grading/demo.
-      if (/^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin)) return callback(null, true);
+      // Only this project's Vercel production/preview deployments.
+      if (/^https:\/\/carenova-client(-[a-z0-9-]+)?\.vercel\.app$/i.test(origin))
+        return callback(null, true);
       return callback(null, false);
     },
     credentials: true,
@@ -44,7 +57,8 @@ app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true })); // SSLCommerz callbacks post form data
 
 app.get("/api/health", (_req, res) => {
-  res.json({ status: "ok", db: getDbMode() });
+  const dbUp = mongoose.connection.readyState === 1;
+  res.status(dbUp ? 200 : 503).json({ status: dbUp ? "ok" : "degraded", db: getDbMode() });
 });
 app.get("/", (_req, res) => {
   res.json({ name: "CareNova API", status: "ok", health: "/api/health" });

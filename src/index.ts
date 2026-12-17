@@ -12,8 +12,13 @@ async function main() {
   });
 
   // Graceful shutdown so the in-memory MongoDB temp files are cleaned up.
+  let shuttingDown = false;
   const shutdown = async () => {
-    server.close();
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const force = setTimeout(() => process.exit(0), 10000);
+    force.unref();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     await disconnectDb().catch(() => undefined);
     process.exit(0);
   };

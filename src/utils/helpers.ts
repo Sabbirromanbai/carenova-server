@@ -7,6 +7,9 @@ export function fail(res: Response, status: number, message: string): Response {
 
 /** Password rule: >= 6 chars, >= 1 uppercase, >= 1 lowercase. */
 export function validatePassword(password: unknown): string | null {
+  if (typeof password === "string" && password.length > 128) {
+    return "Password must be at most 128 characters long.";
+  }
   if (typeof password !== "string" || password.length < 6) {
     return "Password must be at least 6 characters long.";
   }
@@ -33,7 +36,7 @@ export function makeBookingRef(): string {
 }
 
 export function makeTransactionId(): string {
-  return `CN-TXN-${Date.now()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+  return `CN-TXN-${Date.now()}-${crypto.randomBytes(12).toString("hex").toUpperCase()}`;
 }
 
 export function todayStr(offsetDays = 0): string {
@@ -59,4 +62,14 @@ export function asyncHandler(
   return (req: any, res: Response, next: any) => {
     Promise.resolve(fn(req, res, next)).catch(next);
   };
+}
+
+/** True only for a 24-hex ObjectId string (blocks operator-injection objects). */
+export function isObjectIdString(v: unknown): v is string {
+  return typeof v === "string" && /^[a-f\d]{24}$/i.test(v);
+}
+
+/** String query/body value or undefined (objects/arrays are rejected). */
+export function strParam(v: unknown, max = 200): string | undefined {
+  return typeof v === "string" && v.length <= max ? v : undefined;
 }

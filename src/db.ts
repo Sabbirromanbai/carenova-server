@@ -17,8 +17,11 @@ export function getDbMode(): DbMode {
  *   (local demo, free-tier deploy) with zero database setup.
  */
 export async function connectDb(): Promise<DbMode> {
+  if (config.isProduction && !config.mongodbUri) {
+    throw new Error("MONGODB_URI is required in production; in-memory fallback is disabled.");
+  }
   if (config.mongodbUri) {
-    await mongoose.connect(config.mongodbUri);
+    await mongoose.connect(config.mongodbUri, { serverSelectionTimeoutMS: 10000 });
     dbMode = "atlas";
     console.log("[db] Connected to MongoDB via MONGODB_URI (Atlas/external).");
   } else {
@@ -29,7 +32,7 @@ export async function connectDb(): Promise<DbMode> {
       binary: { version: process.env.MONGOMS_VERSION || "8.2.6" },
     });
     memoryServer = server;
-    await mongoose.connect(server.getUri("carenova"));
+    await mongoose.connect(server.getUri("carenova"), { serverSelectionTimeoutMS: 10000 });
     dbMode = "memory";
     console.log(
       "[db] MONGODB_URI not set — using in-memory MongoDB (mongodb-memory-server). Demo data will be auto-seeded."

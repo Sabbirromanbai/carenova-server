@@ -31,7 +31,7 @@ export function requireAuth(...roles: Role[]) {
 
       let payload: { sub?: string; purpose?: string };
       try {
-        payload = jwt.verify(token, config.jwtSecret) as { sub?: string; purpose?: string };
+        payload = jwt.verify(token, config.jwtSecret, { algorithms: ["HS256"] }) as { sub?: string; purpose?: string };
       } catch {
         return fail(res, 401, "Invalid or expired token. Please log in again.");
       }

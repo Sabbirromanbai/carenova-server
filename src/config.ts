@@ -2,7 +2,22 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
+const isProduction = process.env.NODE_ENV === "production";
+if (isProduction) {
+  const missing = ["MONGODB_URI", "JWT_SECRET", "CLIENT_URL"].filter(
+    (k) => !process.env[k]?.trim()
+  );
+  if (missing.length > 0) {
+    // Fail safely: never boot production on in-memory DB / known JWT secret.
+    throw new Error(
+      `Missing required production env vars: ${missing.join(", ")}. Refusing to start.`
+    );
+  }
+}
+
 export const config = {
+  isProduction,
+  serverUrl: (process.env.SERVER_URL || "").replace(/\/$/, ""),
   port: Number(process.env.PORT || 5000),
   mongodbUri: process.env.MONGODB_URI || "",
   jwtSecret: process.env.JWT_SECRET || "carenova-dev-secret-change-me",
