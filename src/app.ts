@@ -57,8 +57,16 @@ app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true })); // SSLCommerz callbacks post form data
 
 app.get("/api/health", (_req, res) => {
+  // Always 200 while process is up: Render health-check failure kills the
+  // instance, turning a DB blip into a permanent 502. Report db state instead.
   const dbUp = mongoose.connection.readyState === 1;
-  res.status(dbUp ? 200 : 503).json({ status: dbUp ? "ok" : "degraded", db: getDbMode() });
+  res.json({ status: dbUp ? "ok" : "starting", db: getDbMode(), dbUp });
+});
+// Fast, clear 503 while DB is still connecting (client auto-retries these)
+// instead of mongoose buffering each query ~10s and looking "stuck".
+app.use("/api", (req, res, next) => {
+  if (mongoose.connection.readyState === 1) return next();
+  return res.status(503).json({ message: "Server is waking up, please retry in a few seconds." });
 });
 app.get("/", (_req, res) => {
   res.json({ name: "CareNova API", status: "ok", health: "/api/health" });
