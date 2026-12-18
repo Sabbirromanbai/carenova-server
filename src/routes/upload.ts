@@ -152,12 +152,12 @@ async function uploadImage(req: Request, res: Response): Promise<Response> {
 // This router is mounted before the global 1 MB parser in app.ts.
 router.get("/image/:id", async (req: Request, res: Response) => {
   try {
-    const doc = await UploadedImage.findById(req.params.id).lean();
+    const doc = await UploadedImage.findById(req.params.id);
     if (!doc) return fail(res, 404, "Image not found.");
     res.setHeader("Content-Type", doc.contentType);
     res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
     res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
-    return res.send(Buffer.from(doc.data as unknown as Buffer));
+    return res.send(doc.data);
   } catch {
     return fail(res, 404, "Image not found.");
   }
