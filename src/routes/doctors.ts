@@ -4,6 +4,10 @@ import { Department } from "../models/Department";
 import { Slot, publicSlot } from "../models/Slot";
 import { asyncHandler, fail, isObjectIdString, strParam, todayStr } from "../utils/helpers";
 import { shapeDoctor, shapeDoctors } from "../utils/doctorShape";
+import { Appointment } from "../models/Appointment";
+import { Review } from "../models/Review";
+import { config, sslcommerzEnabled } from "../config";
+import { expireStalePending } from "../utils/expirePending";
 
 const router = Router();
 
@@ -28,8 +32,8 @@ router.get(
     const maxFee = strParam(req.query.maxFee, 20);
     const sort = strParam(req.query.sort, 30);
     const mode = strParam(req.query.mode, 20);
-    const page = Math.max(1, Number(req.query.page) || 1);
-    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 9));
+    const page = Math.min(1000, Math.max(1, Math.floor(Number(req.query.page)) || 1));
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(req.query.limit)) || 9)); // hard cap
 
     const filter: Record<string, unknown> = { ...PUBLIC_DOCTOR_FILTER };
     if (department) filter.department = department;
@@ -102,6 +106,7 @@ router.get(
     if (!isObjectIdString(req.params.id)) return fail(res, 404, "Doctor not found.");
     const doctor = await Doctor.findOne({ _id: req.params.id, ...PUBLIC_DOCTOR_FILTER });
     if (!doctor) return fail(res, 404, "Doctor not found.");
+    await expireStalePending({ doctorId: doctor._id });
     const slots = await Slot.find({ doctorId: doctor._id, date: { $gte: todayStr() } }).sort({
       date: 1,
       startTime: 1,
@@ -133,3 +138,33 @@ router.get(
 );
 
 export default router;
+
+/** GET /api/stats -> real platform counts for homepage trust metrics (no invented numbers) */
+router.get("/stats", asyncHandler(async (_req, res: Response) => {
+  const [verifiedDoctors, departments, completedConsultations, ratingAgg] = await Promise.all([
+    Doctor.countDocuments(PUBLIC_DOCTOR_FILTER),
+    Department.countDocuments(),
+    Appointment.countDocuments({ status: "Completed" }),
+    Review.aggregate([{ $group: { _id: null, avg: { $avg: "$rating" }, count: { $sum: 1 },
+      satisfied: { $sum: { $cond: [{ $gte: ["$rating", 4] }, 1, 0] } } } }]),
+  ]);
+  const r = ratingAgg[0];
+  return res.json({
+    verifiedDoctors, departments, completedConsultations,
+    averageRating: r ? Math.round(r.avg * 10) / 10 : null,
+    reviewCount: r?.count || 0,
+    satisfactionPercent: r?.count ? Math.round((r.satisfied / r.count) * 1000) / 10 : null,
+  });
+}));
+
+/** GET /api/config/status -> which integrations are configured (booleans only, no secrets) */
+router.get("/config/status", asyncHandler(async (_req, res: Response) => {
+  return res.json({
+    sslcommerz: sslcommerzEnabled,
+    sslcommerzLive: config.sslcommerz.isLive,
+    googleOAuth: Boolean(config.googleClientId),
+    imgbb: Boolean(config.imgbbApiKey),
+    gemini: Boolean(config.geminiApiKey),
+    paymentMode: sslcommerzEnabled ? "sslcommerz" : "demo-checkout",
+  });
+}));

@@ -117,6 +117,7 @@ src/
 
 ## Known limitations
 
+- `GET /api/stats` returns real platform counts; `GET /api/config/status` reports which integrations (SSLCommerz/Google/ImgBB/Gemini) are configured — booleans only, no secrets. Unpaid Pending bookings expire after 30 minutes and free their slot.
 - Without SSLCommerz store credentials the payment flow uses the demo checkout (test mode, no real money); add sandbox credentials to exercise the real gateway.
 - Rate limiting is in-memory per instance (fine for a single free-tier instance).
 - JWT sessions last 7 days and are stored client-side; there is no server-side revocation list.

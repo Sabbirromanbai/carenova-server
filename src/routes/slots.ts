@@ -3,6 +3,7 @@ import { Slot, publicSlot } from "../models/Slot";
 import { AuthRequest, requireAuth } from "../middleware/auth";
 import { asyncHandler, fail, timeToMinutes, todayStr } from "../utils/helpers";
 import { findDoctorByUser, isVerifiedDoctor } from "../utils/doctorShape";
+import { withLock } from "../utils/lock";
 
 const router = Router();
 
@@ -80,23 +81,23 @@ router.post(
     if (error) return fail(res, 400, error);
     const { date, startTime, endTime, fee, mode } = req.body;
 
-    if (await hasCollision(doctor._id.toString(), date, startTime, endTime)) {
-      return fail(
-        res,
-        409,
-        "Slot collision: you already have a slot overlapping this time on that date."
-      );
-    }
-    const slot = await Slot.create({
-      doctorId: doctor._id,
-      date,
-      startTime,
-      endTime,
-      fee: Number(fee),
-      mode: mode || "Online",
-      status: "available",
+    // Serialized per doctor+date: concurrent overlapping creates cannot
+    // both pass the collision check (read-then-create race).
+    return withLock(`slot:${doctor._id}:${date}`, async () => {
+      if (await hasCollision(doctor._id.toString(), date, startTime, endTime)) {
+        return fail(res, 409, "Slot collision: you already have a slot overlapping this time on that date.");
+      }
+      try {
+        const slot = await Slot.create({
+          doctorId: doctor._id, date, startTime, endTime,
+          fee: Number(fee), mode: mode || "Online", status: "available",
+        });
+        return res.status(201).json({ slot: publicSlot(slot) });
+      } catch (err: any) {
+        if (err?.code === 11000) return fail(res, 409, "Slot collision: a slot already starts at this time on that date.");
+        throw err;
+      }
     });
-    return res.status(201).json({ slot: publicSlot(slot) });
   })
 );
 
@@ -131,24 +132,17 @@ router.patch(
     };
     const error = validateSlotInput(merged);
     if (error) return fail(res, 400, error);
-    if (
-      await hasCollision(
-        doctor._id.toString(),
-        merged.date,
-        merged.startTime,
-        merged.endTime,
-        slot._id.toString()
-      )
-    ) {
-      return fail(
-        res,
-        409,
-        "Slot collision: you already have a slot overlapping this time on that date."
-      );
-    }
-    Object.assign(slot, { ...merged, fee: Number(merged.fee) });
-    await slot.save();
-    return res.json({ slot: publicSlot(slot) });
+    return withLock(`slot:${doctor._id}:${merged.date}`, async () => {
+      if (await hasCollision(doctor._id.toString(), merged.date, merged.startTime, merged.endTime, slot._id.toString())) {
+        return fail(res, 409, "Slot collision: you already have a slot overlapping this time on that date.");
+      }
+      Object.assign(slot, { ...merged, fee: Number(merged.fee) });
+      try { await slot.save(); } catch (err: any) {
+        if (err?.code === 11000) return fail(res, 409, "Slot collision: a slot already starts at this time on that date.");
+        throw err;
+      }
+      return res.json({ slot: publicSlot(slot) });
+    });
   })
 );
 

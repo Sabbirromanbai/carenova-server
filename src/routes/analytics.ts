@@ -2,6 +2,7 @@ import { Router, Response } from "express";
 import mongoose from "mongoose";
 import { Appointment } from "../models/Appointment";
 import { Review } from "../models/Review";
+import { Transaction } from "../models/Transaction";
 import { AuthRequest, requireAuth } from "../middleware/auth";
 import { asyncHandler, fail } from "../utils/helpers";
 import { findDoctorByUser, isVerifiedDoctor } from "../utils/doctorShape";
@@ -50,21 +51,29 @@ router.get(
       },
     ]);
 
-    // 2) Monthly volume + revenue (grouped by appointment month).
-    const monthlyVolume = await Appointment.aggregate([
+    // 2) Monthly volume by appointment month; revenue by PAYMENT date
+    // (Transaction.paidAt) so earnings land in the month money was received.
+    const volumeRows = await Appointment.aggregate([
       { $match: { doctorId } },
-      {
-        $group: {
-          _id: { $substr: ["$date", 0, 7] }, // "YYYY-MM" from the slot date
-          count: { $sum: 1 },
-          revenue: {
-            $sum: { $cond: [{ $eq: ["$paymentStatus", "Paid"] }, "$fee", 0] },
-          },
-        },
-      },
-      { $project: { _id: 0, month: "$_id", count: 1, revenue: 1 } },
-      { $sort: { month: 1 } },
+      { $group: { _id: { $substr: ["$date", 0, 7] }, count: { $sum: 1 } } },
+      { $project: { _id: 0, month: "$_id", count: 1 } },
     ]);
+    const revenueRows = await Transaction.aggregate([
+      { $match: { status: "Paid" } },
+      { $lookup: { from: "appointments", localField: "appointmentId", foreignField: "_id", as: "appt" } },
+      { $unwind: "$appt" },
+      { $match: { "appt.doctorId": doctorId } },
+      { $group: { _id: { $dateToString: { format: "%Y-%m", date: { $ifNull: ["$paidAt", "$createdAt"] } } },
+          revenue: { $sum: "$amount" } } },
+      { $project: { _id: 0, month: "$_id", revenue: 1 } },
+    ]);
+    const monthMap = new Map<string, { month: string; count: number; revenue: number }>();
+    for (const v of volumeRows) monthMap.set(v.month, { month: v.month, count: v.count, revenue: 0 });
+    for (const r of revenueRows) {
+      const row = monthMap.get(r.month) || { month: r.month, count: 0, revenue: 0 };
+      row.revenue = r.revenue; monthMap.set(r.month, row);
+    }
+    const monthlyVolume = [...monthMap.values()].sort((a, b) => a.month.localeCompare(b.month));
 
     // 3) Status breakdown for the queue chart.
     const statusRows = await Appointment.aggregate([

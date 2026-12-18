@@ -3,7 +3,9 @@ import { Appointment, publicAppointment } from "../models/Appointment";
 import { Doctor, PUBLIC_DOCTOR_FILTER } from "../models/Doctor";
 import { Slot } from "../models/Slot";
 import { AuthRequest, requireAuth } from "../middleware/auth";
-import { asyncHandler, fail, isObjectIdString, makeBookingRef, todayStr } from "../utils/helpers";
+import { asyncHandler, fail, isObjectIdString, makeBookingRef, timeToMinutes, todayStr } from "../utils/helpers";
+import { withLock } from "../utils/lock";
+import { expireStalePending } from "../utils/expirePending";
 import { findDoctorByUser, isVerifiedDoctor } from "../utils/doctorShape";
 
 const router = Router();
@@ -40,6 +42,20 @@ router.post(
       return fail(res, 409, "This slot is in the past. Please choose an upcoming slot.");
     }
 
+    return withLock(`book:${doctor._id}:${slot.date}`, async () => {
+    await expireStalePending({ doctorId: doctor._id, date: slot.date });
+    // Final overlap guard across ALL slots: no live appointment for this
+    // doctor+date may overlap the requested time window.
+    const start = timeToMinutes(slot.startTime)!;
+    const end = timeToMinutes(slot.endTime)!;
+    const sameDay = await Appointment.find({
+      doctorId: doctor._id, date: slot.date,
+      status: { $in: ["Pending", "Confirmed", "In-Progress"] },
+    }).select("startTime endTime slotId");
+    const overlap = sameDay.some((a) => start < timeToMinutes(a.endTime)! && timeToMinutes(a.startTime)! < end);
+    if (overlap) {
+      return fail(res, 409, "This time overlaps an existing appointment for this doctor. Please choose another slot.");
+    }
     // Atomic claim: only succeeds while the slot is still available.
     const claimed = await Slot.findOneAndUpdate(
       { _id: slot._id, status: "available" },
@@ -97,6 +113,7 @@ router.post(
       throw err;
     }
     return res.status(201).json({ appointment: publicAppointment(appointment) });
+    });
   })
 );
 
