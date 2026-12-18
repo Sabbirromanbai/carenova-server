@@ -21,9 +21,8 @@ router.get(
   requireAuth("operator"),
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const doctor = await findDoctorByUser(req.user!._id.toString());
-    if (!doctor) return fail(res, 404, "Doctor profile not found for this account.");
-    if (!isVerifiedDoctor(doctor))
-      return fail(res, 403, "Your doctor profile is not verified/active yet.");
+    if (!doctor || !isVerifiedDoctor(doctor))
+      return res.json({ totalRevenue:0,totalAppointments:0,completedAppointments:0,averageRating:0,monthlyVolume:[],statusBreakdown:[],profilePending:true });
     const doctorId = new mongoose.Types.ObjectId(doctor._id.toString());
 
     // 1) Headline totals: revenue counts Paid appointments only.

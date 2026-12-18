@@ -171,9 +171,7 @@ router.get(
   requireAuth("operator"),
   asyncHandler(async (req: AuthRequest, res: Response) => {
     const doctor = await findDoctorByUser(req.user!._id.toString());
-    if (!doctor) return fail(res, 404, "Doctor profile not found for this account.");
-    if (!isVerifiedDoctor(doctor))
-      return fail(res, 403, "Your doctor profile is not verified/active yet.");
+    if (!doctor || !isVerifiedDoctor(doctor)) return res.json({ appointments: [], profilePending: true });
     const appointments = await Appointment.find({ doctorId: doctor._id }).sort({
       date: 1,
       startTime: 1,
