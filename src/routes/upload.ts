@@ -1,6 +1,7 @@
 import express, { Router, Request, Response, NextFunction } from "express";
 import { config } from "../config";
 import { fail } from "../utils/helpers";
+import { UploadedImage } from "../models/UploadedImage";
 
 /**
  * Image upload via ImgBB (https://api.imgbb.com/1/upload).
@@ -67,13 +68,6 @@ function detectKind(buf: Buffer): ImageKind | null {
 }
 
 async function uploadImage(req: Request, res: Response): Promise<Response> {
-  if (!config.imgbbApiKey) {
-    return fail(
-      res,
-      503,
-      "Image upload is not configured yet (IMGBB_API_KEY missing). Paste an image URL instead."
-    );
-  }
   if (rateLimited(clientIp(req))) {
     return fail(res, 429, "Too many image uploads. Please wait a few minutes and try again.");
   }
@@ -110,42 +104,65 @@ async function uploadImage(req: Request, res: Response): Promise<Response> {
       ? rawName.replace(/\.[a-zA-Z0-9]+$/, "").replace(/[^a-zA-Z0-9-_ ]/g, "").trim().slice(0, 80)
       : "";
 
-  const form = new URLSearchParams();
-  form.set("image", base64);
-  if (name) form.set("name", name);
-
-  let resp: globalThis.Response;
-  try {
-    resp = await fetch(
-      `https://api.imgbb.com/1/upload?key=${encodeURIComponent(config.imgbbApiKey)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: form.toString(),
-        signal: AbortSignal.timeout(30_000),
+  // 1) Try ImgBB first (8s max — never hang the user for 30s+).
+  if (config.imgbbApiKey) {
+    try {
+      const form = new URLSearchParams();
+      form.set("image", base64);
+      if (name) form.set("name", name);
+      const resp = await fetch(
+        `https://api.imgbb.com/1/upload?key=${encodeURIComponent(config.imgbbApiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: form.toString(),
+          signal: AbortSignal.timeout(8_000),
+        }
+      );
+      const data = (await resp.json().catch(() => null)) as
+        | { success?: boolean; data?: { url?: string; display_url?: string; thumb?: { url?: string } } }
+        | null;
+      if (resp.ok && data?.success && data.data?.url) {
+        return res.json({
+          url: data.data.url,
+          displayUrl: data.data.display_url || data.data.url,
+          thumbUrl: data.data.thumb?.url || null,
+          host: "imgbb",
+        });
       }
-    );
+    } catch {
+      // fall through to local storage
+    }
+  }
+
+  // 2) Fallback: store in MongoDB and serve from this API. Always works
+  //    even when the image host / its key is down.
+  try {
+    const contentType =
+      kind === "jpg" ? "image/jpeg" : kind === "png" ? "image/png" : kind === "webp" ? "image/webp" : "image/gif";
+    const doc = await UploadedImage.create({ data: buf, contentType });
+    const url = `${req.protocol}://${req.get("host")}/api/upload/image/${doc._id}`;
+    return res.json({ url, displayUrl: url, thumbUrl: url, host: "carenova" });
   } catch {
-    return fail(res, 502, "Image host is unreachable right now. Please try again, or paste an image URL instead.");
+    return fail(res, 502, "Photo upload failed. Please try again, or paste an image URL instead.");
   }
-
-  const data = (await resp.json().catch(() => null)) as
-    | { success?: boolean; data?: { url?: string; display_url?: string; delete_url?: string; thumb?: { url?: string } } }
-    | null;
-
-  if (!resp.ok || !data?.success || !data.data?.url) {
-    return fail(res, 502, "Image upload failed at the image host. Please try again, or paste an image URL instead.");
-  }
-
-  return res.json({
-    url: data.data.url,
-    displayUrl: data.data.display_url || data.data.url,
-    thumbUrl: data.data.thumb?.url || null,
-  });
 }
 
 // Route-level JSON parser with a larger limit (5 MB image ≈ 6.7 MB base64).
 // This router is mounted before the global 1 MB parser in app.ts.
+router.get("/image/:id", async (req: Request, res: Response) => {
+  try {
+    const doc = await UploadedImage.findById(req.params.id).lean();
+    if (!doc) return fail(res, 404, "Image not found.");
+    res.setHeader("Content-Type", doc.contentType);
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+    return res.send(Buffer.from(doc.data as unknown as Buffer));
+  } catch {
+    return fail(res, 404, "Image not found.");
+  }
+});
+
 router.post(
   "/image",
   express.json({ limit: "8mb" }),
