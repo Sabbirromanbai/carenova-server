@@ -28,5 +28,9 @@ services:
         value: testbox
       - key: SSLCOMMERZ_STORE_PASSWORD
         value: qwerty
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_PUBLISHABLE_KEY
+        sync: false
       - key: SSLCOMMERZ_IS_LIVE
         value: "false"

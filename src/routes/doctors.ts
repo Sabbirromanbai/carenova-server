@@ -6,7 +6,7 @@ import { asyncHandler, fail, isObjectIdString, strParam, todayStr } from "../uti
 import { shapeDoctor, shapeDoctors } from "../utils/doctorShape";
 import { Appointment } from "../models/Appointment";
 import { Review } from "../models/Review";
-import { config, sslcommerzEnabled } from "../config";
+import { config, sslcommerzEnabled, stripeEnabled } from "../config";
 import { expireStalePending } from "../utils/expirePending";
 
 const router = Router();
@@ -165,6 +165,7 @@ router.get("/config/status", asyncHandler(async (_req, res: Response) => {
     googleOAuth: Boolean(config.googleClientId),
     imgbb: Boolean(config.imgbbApiKey),
     gemini: Boolean(config.geminiApiKey),
-    paymentMode: sslcommerzEnabled ? "sslcommerz" : "demo-checkout",
+    stripe: stripeEnabled,
+    paymentMode: stripeEnabled ? "stripe" : sslcommerzEnabled ? "sslcommerz" : "demo-checkout",
   });
 }));

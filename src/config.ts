@@ -30,6 +30,8 @@ export const config = {
     storePassword: process.env.SSLCOMMERZ_STORE_PASSWORD || "qwerty",
     isLive: process.env.SSLCOMMERZ_IS_LIVE === "true",
   },
+  stripeSecretKey: process.env.STRIPE_SECRET_KEY || "",
+  stripePublishableKey: process.env.STRIPE_PUBLISHABLE_KEY || "",
   geminiApiKey: process.env.GEMINI_API_KEY || "",
   googleClientId: process.env.GOOGLE_CLIENT_ID || "",
   googleClientSecret: process.env.GOOGLE_CLIENT_SECRET || "",
@@ -41,3 +43,4 @@ export const config = {
 export const sslcommerzEnabled = Boolean(
   config.sslcommerz.storeId && config.sslcommerz.storePassword
 );
+export const stripeEnabled = Boolean(config.stripeSecretKey);

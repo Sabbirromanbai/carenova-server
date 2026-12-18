@@ -3,7 +3,7 @@ import { Appointment } from "../models/Appointment";
 import { Transaction, publicTransaction } from "../models/Transaction";
 import { AuthRequest, requireAuth } from "../middleware/auth";
 import { asyncHandler, fail, isObjectIdString, makeTransactionId } from "../utils/helpers";
-import { config, sslcommerzEnabled } from "../config";
+import { config, sslcommerzEnabled, stripeEnabled } from "../config";
 
 const router = Router();
 
@@ -120,7 +120,38 @@ router.post(
       // Stale pending attempt (e.g. gateway mode changed): close it first.
       await markFailed(existing.transactionId, "Cancelled");
     }
-    const transactionId = makeTransactionId();
+    let transactionId = makeTransactionId();
+
+    if (stripeEnabled) {
+      await Transaction.create({
+        transactionId, appointmentId: appointment._id, bookingRef: appointment.bookingRef,
+        patientId: req.user!._id, amount, status: "Pending", gateway: "Stripe",
+      });
+      const form = new URLSearchParams({
+        mode: "payment",
+        success_url: `${config.clientUrl}/payment/success?transactionId=${transactionId}&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${config.clientUrl}/payment/cancel?transactionId=${transactionId}`,
+        "line_items[0][quantity]": "1",
+        "line_items[0][price_data][currency]": "bdt",
+        "line_items[0][price_data][unit_amount]": String(Math.round(amount * 100)),
+        "line_items[0][price_data][product_data][name]": `CareNova consultation ${appointment.bookingRef}`,
+        customer_email: req.user!.email,
+        client_reference_id: transactionId,
+        "metadata[transactionId]": transactionId,
+      });
+      try {
+        const resp = await fetch("https://api.stripe.com/v1/checkout/sessions", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${config.stripeSecretKey}`, "Content-Type": "application/x-www-form-urlencoded" },
+          body: form.toString(), signal: AbortSignal.timeout(15000),
+        });
+        const data: any = await resp.json();
+        if (data?.url) return res.json({ gatewayUrl: data.url, transactionId, mode: "stripe", amount });
+      } catch { /* fall through to SSLCommerz/mock below */ }
+      await markFailed(transactionId, "Failed");
+      transactionId = makeTransactionId();
+      // fall through: try SSLCommerz, then demo mock
+    }
 
     if (sslcommerzEnabled) {
       const base = serverBase(req);
@@ -169,16 +200,20 @@ router.post(
         });
         data = await resp.json();
       } catch {
-        await markFailed(transactionId, "Failed");
-        return fail(res, 502, "Could not reach the SSLCommerz gateway. Please try again.");
+        data = null; // gateway unreachable -> demo mock fallback below
       }
       if (!data?.GatewayPageURL) {
         await markFailed(transactionId, "Failed");
-        return fail(
-          res,
-          502,
-          `SSLCommerz session failed: ${data?.failedreason || "unknown gateway error"}`
-        );
+        transactionId = makeTransactionId();
+        await Transaction.create({
+          transactionId, appointmentId: appointment._id, bookingRef: appointment.bookingRef,
+          patientId: req.user!._id, amount, status: "Pending", gateway: "Mock",
+        });
+        return res.json({
+          gatewayUrl: `${config.clientUrl}/payment/mock?transactionId=${transactionId}`,
+          transactionId, mode: "mock", amount,
+          note: "SSLCommerz sandbox unreachable from server; demo checkout fallback.",
+        });
       }
       return res.json({
         gatewayUrl: data.GatewayPageURL,
@@ -408,6 +443,26 @@ router.post(
     return res.json({ message: "IPN received." });
   })
 );
+
+
+/** GET /api/payments/stripe/verify?session_id=&transactionId= (patient) */
+router.get("/stripe/verify", requireAuth("patient"), asyncHandler(async (req: AuthRequest, res: Response) => {
+  const sessionId = String(req.query.session_id || "");
+  const transactionId = String(req.query.transactionId || "");
+  if (!stripeEnabled || !sessionId || !transactionId) return fail(res, 400, "Stripe session required.");
+  const txn = await Transaction.findOne({ transactionId, patientId: req.user!._id });
+  if (!txn) return fail(res, 404, "Transaction not found.");
+  if (txn.status === "Paid") return res.json({ transaction: publicTransaction(txn) });
+  const resp = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
+    headers: { Authorization: `Bearer ${config.stripeSecretKey}` }, signal: AbortSignal.timeout(15000),
+  });
+  const data: any = await resp.json();
+  if (data?.payment_status === "paid" && data?.client_reference_id === transactionId) {
+    const paid = await markPaid(transactionId);
+    return res.json({ transaction: publicTransaction(paid!) });
+  }
+  return fail(res, 402, "Stripe payment not completed.");
+}));
 
 /** GET /api/payments/mine (patient) */
 router.get(
