@@ -25,8 +25,8 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: SSLCOMMERZ_STORE_ID
-        sync: false
+        value: testbox
       - key: SSLCOMMERZ_STORE_PASSWORD
-        sync: false
+        value: qwerty
       - key: SSLCOMMERZ_IS_LIVE
         value: "false"

@@ -23,8 +23,11 @@ export const config = {
   jwtSecret: process.env.JWT_SECRET || "carenova-dev-secret-change-me",
   clientUrl: (process.env.CLIENT_URL || "http://localhost:3000").replace(/\/$/, ""),
   sslcommerz: {
-    storeId: process.env.SSLCOMMERZ_STORE_ID || "",
-    storePassword: process.env.SSLCOMMERZ_STORE_PASSWORD || "",
+    // Public SSLCommerz sandbox test store (docs: testbox) as fallback so
+    // the assignment demo runs a real sandbox session without a merchant
+    // account. Real credentials in env always override; never used live.
+    storeId: process.env.SSLCOMMERZ_STORE_ID || "testbox",
+    storePassword: process.env.SSLCOMMERZ_STORE_PASSWORD || "qwerty",
     isLive: process.env.SSLCOMMERZ_IS_LIVE === "true",
   },
   geminiApiKey: process.env.GEMINI_API_KEY || "",
